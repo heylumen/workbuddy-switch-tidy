@@ -32,6 +32,8 @@ use crate::modules::variant::WbVariant;
 pub type ProgressFn = Box<dyn Fn(&str) + Send + Sync>;
 
 /// `restart=false` 携带会话写入意图时的拒绝文案（复制/同步各自一条）。
+pub const MOVE_WITHOUT_RESTART_MESSAGE: &str =
+    "本次切换未重启 WorkBuddy（restart=false），已拒绝会话归属迁移请求；如需迁移请勾选重启切换";
 pub const COPY_WITHOUT_RESTART_MESSAGE: &str =
     "本次切换未重启 WorkBuddy（restart=false），已拒绝会话复制请求；如需复制请勾选重启切换";
 pub const SYNC_WITHOUT_RESTART_MESSAGE: &str =
@@ -120,9 +122,11 @@ fn unfinished_writes_detail(writes: &[Operation]) -> String {
 
 /// restart=false 时携带写入意图：显式拒绝对应的会话操作（不静默丢弃，design §4.1）。
 fn reject_session_writes_without_restart(
+    has_move: bool,
     has_copy: bool,
     has_sync: bool,
-) -> (Option<Value>, Option<Value>) {
+) -> (Option<Value>, Option<Value>, Option<Value>) {
+    let moved = has_move.then(|| json!({ "error": MOVE_WITHOUT_RESTART_MESSAGE }));
     let copy = has_copy.then(|| json!({ "error": COPY_WITHOUT_RESTART_MESSAGE }));
     let sync = has_sync.then(|| {
         json!({
@@ -131,7 +135,7 @@ fn reject_session_writes_without_restart(
             "errors": [{ "error": SYNC_WITHOUT_RESTART_MESSAGE }],
         })
     });
-    (copy, sync)
+    (moved, copy, sync)
 }
 
 /// 切号最小间隔（毫秒）：防误连点，也避免短时间多次切号触发风控。
@@ -152,7 +156,7 @@ fn env_u64(name: &str, default: u64, max: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn switch_min_interval_ms() -> u64 {
+pub(crate) fn switch_min_interval_ms() -> u64 {
     // 测试进程里默认放行：单元测试会在同一进程内连续调用切换。
     // 生产默认 5s：既挡住误连点，又不至于让"选错号立刻切回"等 10 秒。
     #[cfg(test)]
@@ -162,7 +166,7 @@ fn switch_min_interval_ms() -> u64 {
     env_u64(SWITCH_MIN_INTERVAL_ENV, default_ms, 600_000)
 }
 
-fn switch_max_per_window() -> usize {
+pub(crate) fn switch_max_per_window() -> usize {
     env_u64(
         SWITCH_MAX_PER_WINDOW_ENV,
         SWITCH_MAX_PER_WINDOW_DEFAULT as u64,
@@ -288,13 +292,19 @@ fn precheck_target_account(acc: &Value) -> Result<Option<String>, String> {
 
 /// 切换账号。
 ///
+/// `move_owner_session_ids` 非空时先做**归属迁移**（零拷贝，只改 `sessions.user_id`）；
 /// `copy_session_ids` 非空时按路径 B 复制勾选会话（新 id，云端可同步）；
 /// `sync_selections` 非空时把来源账号的新增内容同步到目标账号的关联会话（保留目标
-/// sessionId、标题与自定义标题）。两者共用同一把档位操作锁，顺序执行、不重复写入。
+/// sessionId、标题与自定义标题）。三步顺序执行、不重复写入：迁移与复制/同步**各自**
+/// 在临界区内持同一把档位操作锁（迁移段先取锁并在复制前释放，避免嵌套加锁失败）。
+///
+/// 迁移排在复制之前：迁移不产生正文副本，是「换个账号继续用同一段对话」的正确做法；
+/// 复制保留为显式选项，因为仍有必须复制的情形（迁移会被云端映射守卫拒绝）。
 pub fn switch_account(
     progress_fn: Option<&ProgressFn>,
     account_id: &str,
     restart: bool,
+    move_owner_session_ids: &[String],
     copy_session_ids: &[String],
     sync_selections: &[SyncSelection],
 ) -> Result<Value, String> {
@@ -321,6 +331,7 @@ pub fn switch_account(
     }
     let backup = auth_file::backup_auth_file(variant)?;
 
+    let mut move_report: Option<Value> = None;
     let mut copy_report: Option<Value> = None;
     let mut sync_report: Option<Value> = None;
     let mut recovery_report: Option<Value> = None;
@@ -349,12 +360,64 @@ pub fn switch_account(
         }
         // 本次是否请求了会话写入；同时记下写入前已存在的未完成记录，供写入后比对。
         let ops_paths = SessionPaths::for_variant(variant);
-        let attempts_session_writes = !copy_session_ids.is_empty() || !sync_selections.is_empty();
+        let attempts_session_writes = !move_owner_session_ids.is_empty()
+            || !copy_session_ids.is_empty()
+            || !sync_selections.is_empty();
         let pending_before = if attempts_session_writes {
             pending_operation_ids(&ops_paths, variant)
         } else {
             BTreeSet::new()
         };
+        if !move_owner_session_ids.is_empty() {
+            progress("正在把会话归属迁移到目标账号（零拷贝）…");
+            // 迁移会改 sessions 行，必须与其它会话写入互斥。锁在此作用域内持有、
+            // 复制/同步前释放（那两步内部各自加锁，嵌套会失败）。
+            let _move_lock = session_link::try_acquire_variant_ops_lock(&ops_paths, variant)?;
+            // 逐条迁移：失败只记进报告、不阻断切换（账号仍会切过去），
+            // 但失败原因必须原样带回，界面才能解释「为什么这个会话没跟过来」。
+            let paths = SessionPaths::for_variant(variant);
+            let source_uid = session::current_user_uid(variant).unwrap_or_default();
+            let target_uid = account::get_str(&acc, "uid").unwrap_or_default();
+            let mut moved: Vec<Value> = Vec::new();
+            let mut failed: Vec<Value> = Vec::new();
+            let mut pruned_backups = 0usize;
+            // 来源/目标任一为空时逐条重试只会得到 N 条同样的错误，先给出单条明确原因。
+            let identity_ready = !source_uid.is_empty() && !target_uid.is_empty();
+            if !identity_ready {
+                failed.push(json!({
+                    "sessionId": "",
+                    "error": "读不到来源或目标账号标识，未执行任何迁移；请确认当前已登录且目标账号信息完整",
+                }));
+            }
+            if identity_ready {
+                // 批量入口：整批只备份一次数据库。单条入口每次都整库备份，
+                // 勾 13 个会话就会写出 13 份 3 MB 的库，与省磁盘的目标相悖。
+                let ids: Vec<String> = move_owner_session_ids.to_vec();
+                let batch = session::move_session_owners_batch(
+                    &paths,
+                    variant,
+                    &source_uid,
+                    &target_uid,
+                    &ids,
+                );
+                for outcome in batch.moved {
+                    moved.push(json!({
+                        "sessionId": outcome.session_id,
+                        "title": outcome.title,
+                    }));
+                }
+                for (session_id, error) in batch.failed {
+                    failed.push(json!({ "sessionId": session_id, "error": error }));
+                }
+                pruned_backups = batch.pruned_backups;
+            }
+            // 不带 uid：报告只给界面用，账号标识没有用处，少一处外泄面。
+            move_report = Some(json!({
+                "moved": moved,
+                "failed": failed,
+                "prunedBackups": pruned_backups,
+            }));
+        }
         if !copy_session_ids.is_empty() {
             progress("正在复制会话到目标账号…");
             // 复制失败本身只记进报告、不阻断切换；但若本次留下了未完成的写入，
@@ -419,10 +482,12 @@ pub fn switch_account(
     } else {
         // restart=false 表示本次不做任何会话写入；携带写入意图时显式拒绝该会话操作，
         // 不能静默丢弃（design §4.1）。
-        let (copy, sync) = reject_session_writes_without_restart(
+        let (move_report_rejected, copy, sync) = reject_session_writes_without_restart(
+            !move_owner_session_ids.is_empty(),
             !copy_session_ids.is_empty(),
             !sync_selections.is_empty(),
         );
+        move_report = move_report_rejected;
         copy_report = copy;
         sync_report = sync;
     }
@@ -443,6 +508,9 @@ pub fn switch_account(
         "variant": variant.as_str(),
         "backup": backup.map(|p| p.to_string_lossy().to_string()),
     });
+    if let Some(m) = move_report {
+        result["sessionMove"] = m;
+    }
     if let Some(c) = copy_report {
         result["sessionCopy"] = c;
     }
@@ -646,10 +714,14 @@ mod tests {
         assert!(!pending_operation_ids(&paths, WbVariant::Cn).contains("op-ai"));
     }
 
-    /// restart=false 携带同步意图 → 与复制同样显式拒绝，且契约与成功路径同形。
+    /// restart=false 携带迁移/复制/同步意图 → 一律显式拒绝，且契约与成功路径同形。
     #[test]
     fn session_writes_without_restart_are_rejected_explicitly() {
-        let (copy, sync) = reject_session_writes_without_restart(false, true);
+        let (move_only, copy, sync) = reject_session_writes_without_restart(true, false, false);
+        assert_eq!(move_only.unwrap()["error"], MOVE_WITHOUT_RESTART_MESSAGE);
+        assert!(copy.is_none() && sync.is_none());
+
+        let (_, copy, sync) = reject_session_writes_without_restart(false, false, true);
         assert!(copy.is_none());
         let sync = sync.expect("携带同步意图必须给出拒绝报告");
         assert_eq!(sync["errors"][0]["error"], SYNC_WITHOUT_RESTART_MESSAGE);
@@ -661,7 +733,7 @@ mod tests {
         assert!(sync["skipped"].as_array().unwrap().is_empty());
 
         // 两种意图同时存在：各自拒绝，互不吞掉。
-        let (copy, sync) = reject_session_writes_without_restart(true, true);
+        let (_, copy, sync) = reject_session_writes_without_restart(false, true, true);
         assert_eq!(copy.unwrap()["error"], COPY_WITHOUT_RESTART_MESSAGE);
         assert_eq!(
             sync.unwrap()["errors"][0]["error"],
@@ -669,8 +741,8 @@ mod tests {
         );
 
         // 都没有写入意图：不产生任何报告（保持原有语义）。
-        let (copy, sync) = reject_session_writes_without_restart(false, false);
-        assert!(copy.is_none() && sync.is_none());
+        let (moved, copy, sync) = reject_session_writes_without_restart(false, false, false);
+        assert!(moved.is_none() && copy.is_none() && sync.is_none());
     }
 }
 

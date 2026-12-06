@@ -377,7 +377,7 @@ fn persist_workbuddy_exe(path: &Path, variant: WbVariant) {
 /// 让 Windows PowerShell 按 UTF-8 写 stdout。
 ///
 /// 不这么做时它按**控制台代码页**（简体中文环境是 GBK）输出，而我们按 UTF-8 解码，路径里的
-/// 非 ASCII 字符（例如用户目录 `C:\Users\丁昊`）会变成替换字符 `\u{fffd}`，之后拿它去
+/// 非 ASCII 字符（例如用户目录 `C:/Users/demo`）会变成替换字符 `\u{fffd}`，之后拿它去
 /// spawn 只会得到「系统找不到指定的路径」(os error 3)。
 #[cfg(target_os = "windows")]
 pub(crate) fn utf8_script(script: &str) -> String {
@@ -1315,12 +1315,21 @@ mod tests {
 
         assert_eq!(
             windows_exe_names(WbVariant::Ai),
-            vec!["WorkBuddyAI.exe".to_string()]
+            vec![
+                "WorkBuddyAI.exe".to_string(),
+                "WorkBuddyAI-app.exe".to_string()
+            ]
         );
         assert_eq!(
             windows_exe_names(WbVariant::Cn),
-            vec!["WorkBuddy.exe".to_string()]
+            vec!["WorkBuddy.exe".to_string(), "WorkBuddy-app.exe".to_string()]
         );
+        // 打包名之间也不能互相命中：否则关 CN 会把国际版客户端一起关掉。
+        assert!(!is_workbuddy_image_name("workbuddy-app.exe", WbVariant::Ai));
+        assert!(!is_workbuddy_image_name(
+            "workbuddyai-app.exe",
+            WbVariant::Cn
+        ));
     }
 
     #[test]
@@ -1346,13 +1355,23 @@ mod tests {
     #[test]
     fn registry_probe_script_is_variant_scoped() {
         let ai = windows_registry_probe_script(WbVariant::Ai);
-        assert!(ai.contains("@('WorkBuddyAI.exe')"));
-        assert!(ai.contains("-notmatch 'WorkBuddyAI'"));
+        // 脚本必须带**全部**打包名，否则注册表探测只能找到其中一种安装。
+        assert!(
+            ai.contains("@('WorkBuddyAI.exe','WorkBuddyAI-app.exe')"),
+            "{ai}"
+        );
+        assert!(
+            ai.contains("-notmatch 'WorkBuddyAI|WorkBuddyAI-app'"),
+            "{ai}"
+        );
         assert!(ai.contains("workbuddy-switch|wb-switch"), "自排除保留");
 
         let cn = windows_registry_probe_script(WbVariant::Cn);
-        assert!(cn.contains("@('WorkBuddy.exe')"));
-        assert!(cn.contains("-notmatch 'WorkBuddy'"));
+        assert!(
+            cn.contains("@('WorkBuddy.exe','WorkBuddy-app.exe')"),
+            "{cn}"
+        );
+        assert!(cn.contains("-notmatch 'WorkBuddy|WorkBuddy-app'"), "{cn}");
         assert!(!cn.contains("CodeBuddy.exe"));
     }
 

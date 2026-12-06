@@ -92,6 +92,14 @@ pub(crate) fn markdown_from_jsonl(
     )
 }
 
+/// 导出的坏行：行号、文件内字节偏移与原因。
+#[derive(Debug, Clone)]
+pub(crate) struct BadLine {
+    pub line: usize,
+    pub byte_offset: u64,
+    pub error: String,
+}
+
 /// 会话导出结果（含读取错误，避免坏行被静默吞掉）。
 pub(crate) struct MarkdownExport {
     pub markdown: String,
@@ -99,6 +107,8 @@ pub(crate) struct MarkdownExport {
     pub records: usize,
     /// 第几条记录开始读不下去（坏行/非 UTF-8）；`None` 表示完整读完。
     pub read_error: Option<String>,
+    /// 被跳过的坏行明细；导出只读，不修改原文件。
+    pub bad_lines: Vec<BadLine>,
 }
 
 /// 流式生成 Markdown：逐行读取，**不把整份正文读进内存**。
@@ -106,7 +116,7 @@ pub(crate) struct MarkdownExport {
 /// 实测本机存在 900 MB 级会话；若整份 `read_to_string` 再逐行解析，峰值可达 1.5 GB 以上，
 /// 而输出上限只有 4 MB —— 完全没必要。这里按行消费，内存只与单行大小相关。
 pub(crate) fn markdown_from_reader<R: std::io::BufRead>(
-    reader: R,
+    mut reader: R,
     session_id: &str,
     title: &str,
     uid: &str,
@@ -130,21 +140,59 @@ pub(crate) fn markdown_from_reader<R: std::io::BufRead>(
     let mut total = 0usize;
     let mut truncated = false;
     let mut read_error: Option<String> = None;
-    for item in reader.lines() {
-        let line = match item {
-            Ok(line) => line,
+    let mut bad_lines: Vec<BadLine> = Vec::new();
+    let mut physical_line = 0usize;
+    let mut offset = 0u64;
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        let read = match reader.read_until(b'\n', &mut buffer) {
+            Ok(read) => read,
             Err(error) => {
-                read_error = Some(format!("第 {} 条记录读取失败：{error}", total + 1));
+                read_error = Some(format!(
+                    "第 {} 行（字节 {}）读取失败：{error}",
+                    physical_line + 1,
+                    offset
+                ));
                 break;
             }
         };
-        let line = line.trim();
-        if line.is_empty() {
+        if read == 0 {
+            break;
+        }
+        physical_line += 1;
+        let line_offset = offset;
+        offset = offset.saturating_add(read as u64);
+        let mut line = &buffer[..];
+        if line.ends_with(b"\n") {
+            line = &line[..line.len() - 1];
+        }
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        let Ok(line_text) = std::str::from_utf8(line) else {
+            bad_lines.push(BadLine {
+                line: physical_line,
+                byte_offset: line_offset,
+                error: "不是合法的 UTF-8".to_string(),
+            });
+            continue;
+        };
+        let line_text = line_text.trim();
+        if line_text.is_empty() {
             continue;
         }
         total += 1;
-        let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
+        let record = match serde_json::from_str::<serde_json::Value>(line_text) {
+            Ok(record) => record,
+            Err(error) => {
+                bad_lines.push(BadLine {
+                    line: physical_line,
+                    byte_offset: line_offset,
+                    error: format!("JSON 解析失败：{error}"),
+                });
+                continue;
+            }
         };
         let body = message_text(&record);
         if body.is_empty() {
@@ -175,6 +223,14 @@ pub(crate) fn markdown_from_reader<R: std::io::BufRead>(
     if truncated {
         out.push_str("\n> 内容过大，已截断；完整内容请在客户端查看。\n");
     }
+    if !bad_lines.is_empty() {
+        read_error = Some(format!(
+            "跳过 {} 条无法解析的记录；首条在第 {} 行（字节 {}）",
+            bad_lines.len(),
+            bad_lines[0].line,
+            bad_lines[0].byte_offset
+        ));
+    }
     if let Some(reason) = &read_error {
         out.push_str(&format!(
             "\n> 部分内容读取失败（{reason}），导出可能不完整。\n"
@@ -185,6 +241,7 @@ pub(crate) fn markdown_from_reader<R: std::io::BufRead>(
         messages: kept,
         records: total,
         read_error,
+        bad_lines,
     }
 }
 
@@ -232,6 +289,17 @@ pub fn export_session_markdown(
         variant.as_str(),
     );
     let read_error = export.read_error.clone();
+    let bad_lines: Vec<Value> = export
+        .bad_lines
+        .iter()
+        .map(|line| {
+            json!({
+                "line": line.line,
+                "byteOffset": line.byte_offset,
+                "error": line.error,
+            })
+        })
+        .collect();
     let markdown = export.markdown;
     let kept = export.messages;
     let total = export.records;
@@ -250,6 +318,7 @@ pub fn export_session_markdown(
             }
         ),
         "readError": read_error,
+        "badLines": bad_lines,
     }))
 }
 

@@ -806,6 +806,14 @@ export function screenshotDemoResponse(command: string, args?: Record<string, un
       }
       return { ...appStatus, variant };
     }
+    case "env_check": return {
+      entries: [
+        { name: "WB_SWITCH_COPY_MAX_MB", raw: null, effective: "512 MB", status: "default", note: "单会话复制上限，区间 64–4096" },
+        { name: "WB_SWITCH_COPY_TOTAL_MAX_GB", raw: null, effective: "20 GB", status: "default", note: "单次复制总量上限，区间 1–512" },
+        { name: "WB_SWITCH_MOVE_BACKUP_KEEP", raw: null, effective: "10 批", status: "default", note: "迁移前数据库备份保留批次，区间 1–200" },
+      ],
+      warnings: [],
+    };
     case "get_accounts": return { accounts: demoAccounts };
     case "get_jetbrains_status": return {
       installed: true,

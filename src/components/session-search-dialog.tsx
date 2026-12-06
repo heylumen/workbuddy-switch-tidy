@@ -95,7 +95,14 @@ export function SessionSearchDialog({ variant }: { variant: WbVariant }) {
       anchor.click();
       anchor.remove();
       URL.revokeObjectURL(url);
-      if (data.readError) {
+      if (data.badLines?.length) {
+        toast.warning(`已导出 ${data.messages ?? 0} 条消息，跳过 ${data.badLines.length} 条坏行`, {
+          description: data.badLines
+            .slice(0, 3)
+            .map((line) => `第 ${line.line} 行（字节 ${line.byteOffset}）：${line.error}`)
+            .join("；"),
+        });
+      } else if (data.readError) {
         toast.warning(`已导出 ${data.messages ?? 0} 条消息，但内容不完整`, { description: data.readError });
       } else {
         toast.success(`已导出 ${data.messages ?? 0} 条消息`);

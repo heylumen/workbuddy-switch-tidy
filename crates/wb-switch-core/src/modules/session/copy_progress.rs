@@ -7,11 +7,11 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::rows::{insert_session_copy, verify_session_row, DbCopyOutcome};
-use super::{commit_links, write_copy_body, SessionPaths};
+use super::{commit_links, write_copy_body, write_copy_body_tolerant, SessionPaths};
 use crate::modules::config::now_ms;
 use crate::modules::error_log;
 use crate::modules::session_backup::{self, BackupLifecycle, CleanupOutcome};
-use crate::modules::session_link::{self, ContentSnapshot, OpPhase, Operation};
+use crate::modules::session_link::{self, BadRecord, ContentSnapshot, OpPhase, Operation};
 use crate::modules::variant::WbVariant;
 
 /// 业务完成后的收尾：可靠转 cleanupPending 再回收；失败只报告，不改业务结果。
@@ -87,16 +87,29 @@ pub(crate) fn finish_copy_from_body(
     operation: &mut Operation,
     snapshot: &ContentSnapshot,
     body_source: Option<&Path>,
+    bad_lines: Option<&[BadRecord]>,
 ) -> Result<(), String> {
     if let Some(source_path) = body_source {
-        write_copy_body(
-            snapshot,
-            source_path,
-            source_paths,
-            paths,
-            &operation.source.session_id,
-            &operation.target.session_id,
-        )?;
+        if let Some(bad_lines) = bad_lines {
+            write_copy_body_tolerant(
+                snapshot,
+                source_path,
+                source_paths,
+                paths,
+                &operation.source.session_id,
+                &operation.target.session_id,
+                bad_lines,
+            )?;
+        } else {
+            write_copy_body(
+                snapshot,
+                source_path,
+                source_paths,
+                paths,
+                &operation.source.session_id,
+                &operation.target.session_id,
+            )?;
+        }
         advance_operation(paths, operation, OpPhase::BodyWritten)?;
     }
 

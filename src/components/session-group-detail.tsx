@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { ArrowRight, Check, ChevronDown, ChevronLeft, Copy, Ellipsis, FileDown, FileText, Folder, Info, Link2, Loader2, Plus, RefreshCw, TriangleAlert, Unlink, X } from "lucide-react";
+import { ArrowRight, ArrowRightLeft, Check, ChevronDown, ChevronLeft, Copy, Ellipsis, FileDown, FileText, Folder, Info, Link2, Loader2, Plus, RefreshCw, TriangleAlert, Unlink, X } from "lucide-react";
 import { toast } from "sonner";
 import { DemoAction } from "@/components/demo-action";
 import { DivergencePreviewDialog } from "@/components/divergence-preview-dialog";
@@ -16,7 +16,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
 import { accountVariant, variantIsIntl, variantLabel } from "@/lib/variant";
-import type { SessionGroupClient, SessionGroupCurrentAccount, SessionGroupDetail, SessionGroupMemberDetail, SessionGroupUnifyPlan } from "@/lib/types";
+import type { DeletePropagationPreview, SessionGroupClient, SessionGroupCurrentAccount, SessionGroupDetail, SessionGroupMemberDetail, SessionGroupUnifyPlan } from "@/lib/types";
 import "./session-group-detail.css";
 
 export interface GroupDetailPanelProps {
@@ -33,6 +33,18 @@ export interface GroupDetailPanelProps {
   busy: boolean;
   error: string | null;
   loading: boolean;
+  /** 详情已先渲染，正文/矩阵尚未校验。 */
+  contentPending?: boolean;
+  /** 用户显式触发正文校验（最大组可能很慢）。 */
+  onVerify: () => void;
+  /** 未完成整组校验时，对选中来源/目标做单对校验并同步。 */
+  onPairSync: (sourceMemberId: string, targetMemberId: string) => Promise<void>;
+  /** B-16：预览跨账号传播软删。 */
+  onPreviewDeletePropagation: () => void;
+  onConfirmDeletePropagation: () => Promise<void>;
+  onDismissDeletePropagation: () => void;
+  deletePropagation: DeletePropagationPreview | null;
+  deletePropagationBusy: boolean;
   onClose: () => void;
   onRetry: () => void;
   onPrepareUnify: (member: SessionGroupMemberDetail) => void;
@@ -40,6 +52,8 @@ export interface GroupDetailPanelProps {
   onBatchSync: () => void;
   onAdd: () => Promise<void>;
   onUnlinkMember: (member: SessionGroupMemberDetail) => Promise<void>;
+  /** 迁移归属到当前账号（零拷贝）；仅 workbuddy 客户端提供。 */
+  onMoveToCurrentAccount?: (member: SessionGroupMemberDetail) => Promise<void>;
   addOpen: boolean;
   setAddOpen: (open: boolean) => void;
   fullPage: boolean;
@@ -54,8 +68,14 @@ type GraphLine = { path: string; tone: "default" | "common" | `branch-${number}`
 export function GroupDetailPanel(props: GroupDetailPanelProps) {
   const { detail } = props;
   // 只存被点成员 id，确认框的成员由当前 detail 派生：浮层不会停留在过期数据上。
+  const [moveTargetId, setMoveTargetId] = useState<string | null>(null);
+  const [moveBusy, setMoveBusy] = useState(false);
+  const moveTarget = detail?.members.find((member) => member.memberId === moveTargetId) ?? null;
   const [unlinkTargetId, setUnlinkTargetId] = useState<string | null>(null);
   const [unlinkBusy, setUnlinkBusy] = useState(false);
+  const [pairSourceId, setPairSourceId] = useState("");
+  const [pairTargetId, setPairTargetId] = useState("");
+  const [pairBusy, setPairBusy] = useState(false);
   const unlinkTarget = detail?.members.find((member) => member.memberId === unlinkTargetId) ?? null;
 
   /** 导出该副本为 Markdown（只读；浏览器与桌面端都用 Blob 下载）。 */
@@ -79,7 +99,14 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
       anchor.click();
       anchor.remove();
       URL.revokeObjectURL(url);
-      if (result.readError) {
+      if (result.badLines?.length) {
+        toast.warning(`已导出 ${result.messages ?? 0} 条消息，跳过 ${result.badLines.length} 条坏行`, {
+          description: result.badLines
+            .slice(0, 3)
+            .map((line) => `第 ${line.line} 行（字节 ${line.byteOffset}）：${line.error}`)
+            .join("；"),
+        });
+      } else if (result.readError) {
         toast.warning(`已导出 ${result.messages ?? 0} 条消息，但内容不完整`, {
           description: result.readError,
         });
@@ -141,6 +168,9 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
   const active = detail?.members.filter((member) => member.linkState === "active") ?? [];
   const equal = detail?.summaryStatus === "latest" && active.length > 0;
   const sourceOptions = active.filter((member) => member.canBeSource);
+  const pairSource = active.find((member) => member.memberId === pairSourceId) ?? active[0];
+  const pairTarget = active.find((member) => member.memberId === pairTargetId && member.memberId !== pairSource?.memberId)
+    ?? active.find((member) => member.memberId !== pairSource?.memberId);
   const selectedSource = sourceOptions.find((member) => member.memberId === props.sourceMemberId);
   // Batch sync chooses its own verified source on the backend, independently of the copy form.
   const batchSource = active.find((member) => member.memberId === detail?.safeSourceMemberId);
@@ -206,6 +236,19 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
   function openAdd() {
     props.setAddOpen(true);
   }
+  // 迁移确认：零拷贝改归属，来源账号之后看不到这条会话（正文不复制、磁盘不增加）。
+  async function completeMove() {
+    if (!moveTarget || moveBusy || !props.onMoveToCurrentAccount) return;
+    setMoveBusy(true);
+    try {
+      await props.onMoveToCurrentAccount(moveTarget);
+      setMoveTargetId(null);
+    } catch {
+      // 父层已 toast。
+    } finally {
+      setMoveBusy(false);
+    }
+  }
   // 确认框成员来自当前 detail。成功后父层刷新会让成员消失；失败时父层 toast 并 reject，框留着可重试。
   async function completeUnlink() {
     if (!unlinkTarget || unlinkBusy) return;
@@ -217,6 +260,15 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
       // 父层已 toast。
     } finally {
       setUnlinkBusy(false);
+    }
+  }
+  async function runPairSync() {
+    if (!pairSource || !pairTarget || pairBusy) return;
+    setPairBusy(true);
+    try {
+      await props.onPairSync(pairSource.memberId, pairTarget.memberId);
+    } finally {
+      setPairBusy(false);
     }
   }
   function sourceSelect(label: string) {
@@ -242,9 +294,11 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
       </div>}
       {detail && <>
         <h2 className="session-detail-title break-words text-lg font-semibold leading-snug tracking-tight">{detail.title}</h2>
+        {props.contentPending && <Alert className="my-3 items-start py-2"><Info className="mt-0.5 size-4" /><AlertTitle className="text-xs">{props.loading ? "正在校验内容" : "内容尚未校验"}</AlertTitle><AlertDescription className="space-y-2 text-[11px] leading-4">成员列表已先显示；整组校验完成前，批量写操作不可用。{!props.loading && <div className="flex flex-wrap items-center gap-1.5"><Select value={pairSource?.memberId ?? ""} onValueChange={(value) => { setPairSourceId(value); if (value === pairTarget?.memberId) setPairTargetId(""); }}><SelectTrigger size="sm" className="h-7 w-32 bg-background text-[11px]" aria-label="单对同步来源"><SelectValue placeholder="来源" /></SelectTrigger><SelectContent>{active.map((member) => <SelectItem key={member.memberId} value={member.memberId} className="text-xs">{member.accountName}</SelectItem>)}</SelectContent></Select><span aria-hidden="true">→</span><Select value={pairTarget?.memberId ?? ""} onValueChange={setPairTargetId}><SelectTrigger size="sm" className="h-7 w-32 bg-background text-[11px]" aria-label="单对同步目标"><SelectValue placeholder="目标" /></SelectTrigger><SelectContent>{active.filter((member) => member.memberId !== pairSource?.memberId).map((member) => <SelectItem key={member.memberId} value={member.memberId} className="text-xs">{member.accountName}</SelectItem>)}</SelectContent></Select><Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={!pairSource || !pairTarget || pairBusy} onClick={() => void runPairSync()}>{pairBusy ? <Loader2 className="size-3.5 animate-spin" /> : null}{pairBusy ? "校验中…" : "校验并同步"}</Button></div>}</AlertDescription></Alert>}
         <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1">
           <Badge variant="success">{clientNames[props.client]}</Badge>
           <span className="flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground"><Folder className="size-3 shrink-0" /><span className="truncate" title={detail.projectLabel}>{detail.projectLabel || "未标记项目"}</span></span>
+          {props.client === "workbuddy" && <Button variant="outline" size="sm" className="ml-auto h-7 px-2 text-xs" disabled={props.loading || props.deletePropagationBusy} onClick={props.onPreviewDeletePropagation}>{props.deletePropagationBusy ? <Loader2 className="size-3.5 animate-spin" /> : null}{props.deletePropagationBusy ? "预览中…" : "传播删除"}</Button>}
         </div>
         <Alert variant={conflict ? "destructive" : canBatch ? "warning" : equal ? "success" : "default"} className={`my-3 min-w-0 items-center py-2.5 pr-11 [&>svg]:translate-y-0 ${conflict ? "border-destructive/35 bg-destructive/10 text-destructive dark:text-red-300" : canBatch ? "dark:text-amber-200" : equal ? "" : "bg-muted/70"}`} data-relationship-summary>
           {conflict ? <TriangleAlert aria-hidden="true" /> : equal ? <Check aria-hidden="true" /> : <Info aria-hidden="true" />}
@@ -294,6 +348,9 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
                           <DropdownMenuContent align="end" className="w-36">
                             <DropdownMenuItem onSelect={() => void exportMarkdown(member)}><FileDown />导出 Markdown</DropdownMenuItem>
                             <DropdownMenuItem onSelect={() => setUnlinkTargetId(member.memberId)}><Unlink />取消关联</DropdownMenuItem>
+                            {props.onMoveToCurrentAccount && props.client === "workbuddy" && member.uid !== props.currentAccounts.find((current) => current.variant === member.variant)?.uid && (
+                              <DropdownMenuItem onSelect={() => setMoveTargetId(member.memberId)}><ArrowRightLeft />迁移到本账号</DropdownMenuItem>
+                            )}
                           </DropdownMenuContent>
                         </DropdownMenu>
                       </div>
@@ -376,6 +433,21 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
+    <AlertDialog open={!!moveTarget} onOpenChange={(open) => { if (!open && !moveBusy) setMoveTargetId(null); }}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>把「{moveTarget?.accountName}」的会话迁移到本账号？</AlertDialogTitle>
+          <AlertDialogDescription>
+            只改归属，<strong>不复制正文</strong>，磁盘不会因此变大。
+            迁移后这条会话在「{moveTarget?.accountName}」里将不再显示，内容仍完整保留在本机。
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={moveBusy}>取消</AlertDialogCancel>
+          <DemoAction><Button disabled={moveBusy || props.busy} onClick={() => void completeMove()}>{moveBusy ? "处理中…" : "确认迁移"}</Button></DemoAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
     <AlertDialog open={!!unlinkTarget} onOpenChange={(open) => { if (!open && !unlinkBusy) setUnlinkTargetId(null); }}>
       <AlertDialogContent>
         <AlertDialogHeader>
@@ -387,6 +459,22 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
         <AlertDialogFooter>
           <AlertDialogCancel disabled={unlinkBusy}>取消</AlertDialogCancel>
           <DemoAction><Button variant="destructive" disabled={unlinkBusy || props.busy} onClick={() => void completeUnlink()}>{unlinkBusy ? "处理中…" : "确认取消关联"}</Button></DemoAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+    <AlertDialog open={!!props.deletePropagation} onOpenChange={(open) => { if (!open && !props.deletePropagationBusy) props.onDismissDeletePropagation(); }}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>传播删除状态？</AlertDialogTitle>
+          <AlertDialogDescription>将把 {props.deletePropagation?.targets.length ?? 0} 个账号的副本标记为已删除。只写 `sessions.deleted_at`，不删正文；执行前会生成可恢复清单。</AlertDialogDescription>
+        </AlertDialogHeader>
+        <div className="space-y-2 text-xs">
+          <p><span className="font-medium">已删除来源：</span>{props.deletePropagation?.deleted.map((member) => member.sessionId.slice(0, 8)).join("、") || "-"}</p>
+          <p className="break-words"><span className="font-medium">待传播目标：</span>{props.deletePropagation?.targets.map((member) => member.sessionId.slice(0, 8)).join("、") || "-"}</p>
+        </div>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={props.deletePropagationBusy} onClick={props.onDismissDeletePropagation}>取消</AlertDialogCancel>
+          <Button variant="destructive" disabled={props.deletePropagationBusy} onClick={() => void props.onConfirmDeletePropagation()}>{props.deletePropagationBusy ? "处理中…" : "确认传播删除"}</Button>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

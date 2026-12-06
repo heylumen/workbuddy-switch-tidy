@@ -43,7 +43,12 @@ use crate::modules::variant::WbVariant;
 /// 关联组主表格式版本；读到其它版本一律禁写（保留现场）。
 pub const LINK_STORE_VERSION: u32 = 1;
 /// 正文归一化规则版本；规则变化必须递增（design §3.1）。
-pub const NORMALIZATION_VERSION: u32 = 1;
+/// 新写基线 / 新写 operation 使用的归一版本。
+///
+/// 2026-12-04 升到 v2：读取侧已按「记录里的版本」读取
+/// （见 SUPPORTED_NORMALIZATION_VERSIONS），因此存量 v1 基线继续按 v1 比对，
+/// 该组下次成功同步时自然升级到 v2。
+pub const NORMALIZATION_VERSION: u32 = DIGEST_VERSION_V2;
 /// 配对基线记录格式版本。
 pub const BASELINE_VERSION: u32 = 1;
 /// 操作日志格式版本。
@@ -146,24 +151,188 @@ pub fn normalize_jsonl(text: &str, own_session_id: &str) -> Result<NormalizedCon
         return Err("内容为空".to_string());
     }
 
-    let mut lines: Vec<&str> = text.split('\n').collect();
+    let mut lines: Vec<&str> = split_jsonl_lines(text);
     // 末尾换行（含多个）不算记录；中间空行仍视为异常。
     while lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
     }
 
-    let mut line_digests = Vec::with_capacity(lines.len());
-    for (index, raw) in lines.iter().enumerate() {
+    let line_digests = line_digests_parallel(&lines, own_session_id, false)?;
+    let total_digest = total_digest_of(&line_digests);
+    Ok(NormalizedContent {
+        record_count: line_digests.len(),
+        line_digests,
+        total_digest,
+    })
+}
+
+/// 用 memchr 找换行并切片：与 `text.split('\n')` 结果一致，但避免逐字符扫描。
+fn split_jsonl_lines(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for position in memchr::memchr_iter(b'\n', bytes) {
+        lines.push(&text[start..position]);
+        start = position + 1;
+    }
+    lines.push(&text[start..]);
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+/// 并行逐行归一：按行分块，块内保持行序，块间按原顺序拼接。
+///
+/// 大正文（数百 MB）单线程 serde 解析会占满整组校验时间；这里只并行 CPU 解析，
+/// 不改变 v1/v2 口径、不改变错误行号，也不把整份正文再复制一份。
+fn line_digests_parallel(
+    lines: &[&str],
+    own_session_id: &str,
+    v2: bool,
+) -> Result<Vec<String>, String> {
+    const PARALLEL_MIN_LINES: usize = 2048;
+    if lines.len() < PARALLEL_MIN_LINES {
+        return line_digests_serial(lines, own_session_id, v2);
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    if threads == 1 {
+        return line_digests_serial(lines, own_session_id, v2);
+    }
+    let chunk_size = lines.len().div_ceil(threads);
+    let results: Vec<Result<Vec<String>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = lines
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_index, chunk)| {
+                let base = chunk_index * chunk_size;
+                scope.spawn(move || line_digest_chunk(chunk, base, own_session_id, v2))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("内容校验线程异常，未完成".to_string()))
+            })
+            .collect()
+    });
+    let mut out = Vec::with_capacity(lines.len());
+    for result in results {
+        out.extend(result?);
+    }
+    Ok(out)
+}
+
+fn line_digests_serial(
+    lines: &[&str],
+    own_session_id: &str,
+    v2: bool,
+) -> Result<Vec<String>, String> {
+    line_digest_chunk(lines, 0, own_session_id, v2)
+}
+
+fn line_digest_chunk(
+    lines: &[&str],
+    base: usize,
+    own_session_id: &str,
+    v2: bool,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(lines.len());
+    for (offset, raw) in lines.iter().enumerate() {
+        let index = base + offset;
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         if line.trim().is_empty() {
             return Err(format!("第 {} 行为空，内容可能不完整", index + 1));
         }
-        serde_json::from_str::<serde::de::IgnoredAny>(line)
-            .map_err(|_| format!("第 {} 行的格式无法识别，内容可能不完整", index + 1))?;
-        line_digests.push(line_digest_of(
-            &line.replace(own_session_id, SESSION_ID_MARKER),
-        ));
+        if v2 {
+            let mut value: serde_json::Value = serde_json::from_str(line)
+                .map_err(|_| format!("第 {} 行的格式无法识别，内容可能不完整", index + 1))?;
+            if let Some(object) = value.as_object_mut() {
+                let kind = object
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if NOISE_RECORD_TYPES.contains(&kind) {
+                    continue;
+                }
+                if object.get("sessionId").and_then(serde_json::Value::as_str)
+                    == Some(own_session_id)
+                {
+                    object.insert(
+                        "sessionId".to_string(),
+                        serde_json::Value::String(SESSION_ID_MARKER.to_string()),
+                    );
+                }
+            }
+            let canonical = serde_json::to_string(&value)
+                .map_err(|_| format!("第 {} 行无法规范化", index + 1))?;
+            out.push(line_digest_of(&canonical));
+        } else {
+            serde_json::from_str::<serde::de::IgnoredAny>(line)
+                .map_err(|_| format!("第 {} 行的格式无法识别，内容可能不完整", index + 1))?;
+            out.push(line_digest_of(
+                &line.replace(own_session_id, SESSION_ID_MARKER),
+            ));
+        }
     }
+    Ok(out)
+}
+
+/// 不参与内容判定的记录类型。
+///
+/// - `file-history-snapshot`：客户端用于「回滚到某次文件修改」的追踪记录。副本的
+///   `project_id` 已归一为空，这条链在目标端本就不可用；实测单个 922MB 会话里它
+///   占 69.2% 体积，且随副本数量等比放大。
+/// - `queue-operation`：客户端内部编排记录，恢复会话时没有价值。
+pub const NOISE_RECORD_TYPES: [&str; 2] = ["file-history-snapshot", "queue-operation"];
+
+/// 摘要算法 v1：按「全文替换会话 id」归一，且不区分记录类型。
+pub const DIGEST_VERSION_V1: u32 = 1;
+/// 摘要算法 v2：按「每条记录的 sessionId 字段」归一，并忽略 [`NOISE_RECORD_TYPES`]。
+///
+/// 与 v1 的差别（也是为什么需要它）：
+/// 1. v1 的全文替换会把**消息正文里出现的同一串 id** 一起归一，于是「正文里提到
+///    会话 id」与「没提到」的两份内容会算出同一个摘要——真实文本差异被抹平；
+/// 2. v1 把快照/队列记录计入行摘要，导致剥离这些记录的副本被判成内容不同。
+pub const DIGEST_VERSION_V2: u32 = 2;
+
+/// 按指定版本归一正文。默认调用方仍用 v1，保证既有基线与操作日志语义不变。
+pub fn normalize_jsonl_versioned(
+    text: &str,
+    own_session_id: &str,
+    version: u32,
+) -> Result<NormalizedContent, String> {
+    if version <= DIGEST_VERSION_V1 {
+        return normalize_jsonl(text, own_session_id);
+    }
+    normalize_jsonl_v2(text, own_session_id)
+}
+
+/// v2 归一：字段级 id 归一 + 跳过非对话记录。
+///
+/// 行摘要基于**规范化序列化**（对象键序固定），因此客户端重排键序或改动空白
+/// 不会被误判成「内容不同」；而消息正文的任何真实差异都会体现出来。
+pub fn normalize_jsonl_v2(text: &str, own_session_id: &str) -> Result<NormalizedContent, String> {
+    let own_session_id = own_session_id.trim();
+    if own_session_id.is_empty() {
+        return Err("缺少会话 id，无法读取内容".to_string());
+    }
+    if text.trim().is_empty() {
+        return Err("内容为空".to_string());
+    }
+
+    let mut lines: Vec<&str> = split_jsonl_lines(text);
+    // 末尾换行（含多个）不算记录；中间空行仍视为异常（与 v1 口径一致）。
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+
+    let line_digests = line_digests_parallel(&lines, own_session_id, true)?;
     let total_digest = total_digest_of(&line_digests);
     Ok(NormalizedContent {
         record_count: line_digests.len(),
@@ -199,7 +368,7 @@ const SUMMARY_MAX_RECORDS_CEIL: usize = 5_000_000;
 const AUDIT_SUMMARY_MAX_BYTES: u64 = 2048 * 1024 * 1024;
 
 /// 解析并夹取记录数上限。纯函数，便于单测。
-fn parse_summary_max_records(raw: Option<&str>) -> usize {
+pub(crate) fn parse_summary_max_records(raw: Option<&str>) -> usize {
     let Some(text) = raw else {
         return SUMMARY_MAX_RECORDS_DEFAULT;
     };
@@ -220,7 +389,7 @@ const SUMMARY_MAX_MB_MIN: u64 = 8;
 const SUMMARY_MAX_MB_MAX: u64 = 2048;
 
 /// 解析并夹取上限（MB → 字节）。纯函数，便于单测；空/非法值回退默认。
-fn parse_summary_max_mb(raw: Option<&str>) -> u64 {
+pub(crate) fn parse_summary_max_mb(raw: Option<&str>) -> u64 {
     let Some(text) = raw else {
         return DEFAULT_SUMMARY_SCAN_MAX_BYTES;
     };
@@ -462,6 +631,17 @@ fn read_content_summary_streaming(path: &Path, own_session_id: &str) -> ContentS
 
 /// 读取正文快照并做完整性校验；读取期间文件被改动时判定为不可验证。
 pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState {
+    // 默认按 v1 归一：存量基线与操作日志都是 v1 口径，不能默默改变判定结果。
+    read_content_snapshot_with_version(path, own_session_id, DIGEST_VERSION_V1)
+}
+
+/// 按指定归一版本读取快照。比对方应传入**基线记录里的版本**，否则新基线（v2）
+/// 会与按 v1 算出的内容永不相等。
+pub fn read_content_snapshot_with_version(
+    path: &Path,
+    own_session_id: &str,
+    version: u32,
+) -> ContentState {
     let before = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return ContentState::Missing,
@@ -485,7 +665,7 @@ pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState 
         Err(_) => return ContentState::Unavailable("内容格式异常，无法读取".to_string()),
     };
     let full_digest = full_digest_of(text.as_bytes());
-    match normalize_jsonl(&text, own_session_id) {
+    match normalize_jsonl_versioned(&text, own_session_id, version) {
         Ok(normalized) => ContentState::Ready(ContentSnapshot {
             text,
             full_digest,
@@ -654,6 +834,17 @@ pub enum BaselineState {
 }
 
 impl BaselineState {
+    /// 该基线使用的归一版本；无可用基线时按 v1（与既有内容读取口径一致）。
+    ///
+    /// 比对时必须用这个版本去读正文：新基线按 v2 写入，若仍用 v1 读内容，
+    /// 摘要永不相等，组会被误判成「无法确认」。
+    pub fn normalization_version(&self) -> u32 {
+        match self {
+            BaselineState::Ready(record) => record.normalization_version,
+            _ => DIGEST_VERSION_V1,
+        }
+    }
+
     pub fn ready(&self) -> Option<&BaselineRecord> {
         match self {
             BaselineState::Ready(record) => Some(record),
@@ -1467,6 +1658,18 @@ fn pair_matches(pair: &PairBase, key: &(String, String)) -> bool {
 /// 关联存储读改写：在存储锁内重读、修改、校验、原子写回并递增 revision。
 ///
 /// 存储不可用（损坏/未知版本/权限失败）时直接失败：不得降级成空表覆盖。
+#[cfg(test)]
+mod bench;
+mod prune;
+mod tolerant;
+
+pub use tolerant::{
+    normalize_jsonl_v2_tolerant, read_content_snapshot_v2_tolerant, BadRecord,
+    TolerantContentState, TolerantSnapshot,
+};
+
+pub use prune::{prune_orphan_baselines, BaselinePruneOutcome};
+
 pub fn with_link_store_write<T>(
     paths: &SessionPaths,
     mutate: impl FnOnce(&mut LinkStore) -> Result<T, String>,
@@ -1751,11 +1954,24 @@ pub fn save_baseline(
     Ok(record)
 }
 
+/// 读取时**接受**的归一版本（存量基线与新基线并存）。
+///
+/// 过渡策略（2026-12-04 定）：旧基线按记录里的版本比对，不清空、不误判分叉；
+/// 该组下次成功同步时写入的新基线自然升到 v2。因此读取侧必须同时接受两版。
+pub const SUPPORTED_NORMALIZATION_VERSIONS: [u32; 2] = [DIGEST_VERSION_V1, DIGEST_VERSION_V2];
+
+/// 该归一版本是否仍在支持范围内。
+pub fn is_supported_normalization_version(version: u32) -> bool {
+    SUPPORTED_NORMALIZATION_VERSIONS.contains(&version)
+}
+
 /// 读取配对基线；缺失/损坏/版本不符/归一化版本不符一律视为不可验证（None）。
 pub fn load_baseline(paths: &SessionPaths, baseline_ref: &str) -> Option<BaselineRecord> {
     let text = std::fs::read_to_string(baseline_file(paths, baseline_ref)).ok()?;
     let record: BaselineRecord = serde_json::from_str(&text).ok()?;
-    if !record.is_self_consistent() || record.normalization_version != NORMALIZATION_VERSION {
+    if !record.is_self_consistent()
+        || !is_supported_normalization_version(record.normalization_version)
+    {
         return None;
     }
     Some(record)
@@ -1770,7 +1986,9 @@ pub fn inheritable_baseline(
     pair: &PairBase,
     source_line_digests: &[String],
 ) -> Option<BaselineRecord> {
-    if pair.normalization_version != NORMALIZATION_VERSION {
+    // 升到 v2 后存量配对记录仍是 v1：只要在支持集合内就继续可用，
+    // 否则整机所有关联组会在升级瞬间变成不可用。
+    if !is_supported_normalization_version(pair.normalization_version) {
         return None;
     }
     let record = load_baseline(paths, &pair.baseline_ref)?;
@@ -1793,7 +2011,7 @@ pub fn load_pair_baseline(
     let Some(pair) = find_pair_base(group, member_a, member_b) else {
         return BaselineState::Missing;
     };
-    if pair.normalization_version != NORMALIZATION_VERSION {
+    if !is_supported_normalization_version(pair.normalization_version) {
         return BaselineState::Unverifiable(format!(
             "记录格式版本 {} 不受支持（当前 {}）",
             pair.normalization_version, NORMALIZATION_VERSION
@@ -2191,6 +2409,37 @@ mod tests {
     struct TempDir(PathBuf);
 
     #[test]
+    fn parallel_line_digests_match_serial_for_v1_and_v2() {
+        let lines: Vec<String> = (0..3000)
+            .map(|index| {
+                if index % 7 == 0 {
+                    serde_json::json!({"type":"file-history-snapshot","seq":index}).to_string()
+                } else {
+                    serde_json::json!({"type":"message","sessionId":"own","text":format!("m{index}")})
+                        .to_string()
+                }
+            })
+            .collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        for v2 in [false, true] {
+            let serial = line_digests_serial(&refs, "own", v2).unwrap();
+            let parallel = line_digests_parallel(&refs, "own", v2).unwrap();
+            assert_eq!(serial, parallel, "v2={v2}");
+        }
+    }
+
+    #[test]
+    fn memchr_line_split_matches_string_split() {
+        for text in ["a\nb\n", "a\r\nb\r\n", "a\n\nb\n\n", "a", "\n\n"] {
+            let mut expected: Vec<&str> = text.split('\n').collect();
+            while expected.last().is_some_and(|line| line.is_empty()) {
+                expected.pop();
+            }
+            assert_eq!(split_jsonl_lines(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
     fn streaming_summary_matches_full_snapshot_and_invalidates() {
         let dir = TempDir::new("stream_summary");
         let path = dir.path().join("session.jsonl");
@@ -2314,6 +2563,119 @@ mod tests {
         )
     }
 
+    #[test]
+    fn read_snapshot_with_version_uses_the_requested_normalization() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-switch-versioned-read-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cid = "sess-versioned";
+        let path = dir.join(format!("{cid}.jsonl"));
+        let noise = serde_json::json!({
+            "type": "file-history-snapshot",
+            "sessionId": cid,
+            "snapshot": {"trackedFileBackups": {}},
+        })
+        .to_string();
+        let body = format!(
+            "{noise}
+{}",
+            sample_body(cid)
+        );
+        std::fs::write(&path, body.as_bytes()).unwrap();
+
+        let v1 = read_content_snapshot_with_version(&path, cid, DIGEST_VERSION_V1);
+        let v2 = read_content_snapshot_with_version(&path, cid, DIGEST_VERSION_V2);
+        let (ContentState::Ready(v1), ContentState::Ready(v2)) = (v1, v2) else {
+            panic!("两种版本都应读出 Ready");
+        };
+        assert_eq!(v1.normalized.record_count, 3, "v1 把快照记录也算作内容");
+        assert_eq!(v2.normalized.record_count, 2, "v2 应跳过快照记录");
+        assert_ne!(
+            v1.normalized.total_digest, v2.normalized.total_digest,
+            "不同归一版本必须给出不同摘要（否则版本机制形同虚设）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supported_normalization_versions_accept_legacy_and_new() {
+        // 过渡期：v1（存量基线）与 v2（新基线）都必须能读出来，否则存量组会集体失效。
+        assert!(is_supported_normalization_version(DIGEST_VERSION_V1));
+        assert!(is_supported_normalization_version(DIGEST_VERSION_V2));
+        assert!(!is_supported_normalization_version(0));
+        assert!(!is_supported_normalization_version(3));
+    }
+
+    #[test]
+    fn digest_v2_ignores_snapshot_and_queue_records() {
+        let cid = "sess-v2-noise";
+        let base = sample_body(cid);
+        let noise_head = serde_json::json!({
+            "type": "file-history-snapshot",
+            "sessionId": cid,
+            "snapshot": {"trackedFileBackups": {}},
+        })
+        .to_string();
+        let noise_tail =
+            serde_json::json!({"type": "queue-operation", "sessionId": cid, "op": "x"}).to_string();
+        let with_noise = format!("{noise_head}\n{}\n{noise_tail}\n", base.trim_end());
+
+        let v1 = normalize_jsonl(&with_noise, cid).unwrap();
+        let v2 = normalize_jsonl_v2(&with_noise, cid).unwrap();
+        let plain = normalize_jsonl_v2(&base, cid).unwrap();
+        assert_eq!(v1.record_count, 4, "v1 把噪声记录也算作内容");
+        assert_eq!(v2.record_count, 2, "v2 应跳过快照与队列记录");
+        assert_eq!(
+            v2.total_digest, plain.total_digest,
+            "剥离噪声后的摘要应与不含噪声的正文一致"
+        );
+    }
+
+    #[test]
+    fn digest_v2_exposes_that_copy_rewrites_message_text() {
+        let src_id = "sess-v2-src";
+        let dst_id = "sess-v2-dst";
+        // 源：正文里提到了自己的会话 id（真实场景：用户把 id 粘进对话）
+        let src_line = serde_json::json!({
+            "type": "user",
+            "sessionId": src_id,
+            "text": format!("我的会话 id 是 {src_id}"),
+        })
+        .to_string();
+        // 当前复制实现按行整体替换，正文里的 id 也会被换成目标 id
+        let dst_line = src_line.replace(src_id, dst_id);
+
+        // v1：两边都把各自的 id 归一成标记，于是判定为"一致"——差异被抹平
+        assert_eq!(
+            normalize_jsonl(&src_line, src_id).unwrap().total_digest,
+            normalize_jsonl(&dst_line, dst_id).unwrap().total_digest,
+            "v1 看不出副本改写了正文"
+        );
+        // v2：字段级归一，正文里的差异如实暴露
+        assert_ne!(
+            normalize_jsonl_v2(&src_line, src_id).unwrap().total_digest,
+            normalize_jsonl_v2(&dst_line, dst_id).unwrap().total_digest,
+            "v2 必须暴露正文被改写这件事"
+        );
+    }
+
+    #[test]
+    fn digest_v2_matches_copy_after_id_rewrite() {
+        let src_id = "sess-v2-src";
+        let dst_id = "sess-v2-dst";
+        assert_eq!(
+            normalize_jsonl_v2(&sample_body(src_id), src_id)
+                .unwrap()
+                .total_digest,
+            normalize_jsonl_v2(&sample_body(dst_id), dst_id)
+                .unwrap()
+                .total_digest,
+            "仅会话 id 不同时，v2 摘要应一致——这是副本与原件比较的基础"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // 内容版本
     // -----------------------------------------------------------------------
@@ -2321,8 +2683,8 @@ mod tests {
     /// 归一化只替换本副本自己的 sessionId；其它 sessionId 保留 → 产生保守差异。
     #[test]
     fn normalize_replaces_only_own_session_id() {
-        let other = "11111111-2222-3333-4444-555555555555";
-        let own = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let other = "not-a-preview-token";
+        let own = "session-test-id";
 
         let left = format!(
             "{}\n",
@@ -2330,9 +2692,7 @@ mod tests {
         );
         let right = format!(
             "{}\n",
-            format_args!(
-                r#"{{"sessionId":"{own}","parentSessionId":"99999999-8888-7777-6666-555555555555"}}"#
-            )
+            format_args!(r#"{{"sessionId":"{own}","parentSessionId":"other-test-session"}}"#)
         );
         let left = normalize_jsonl(&left, own).unwrap();
         let right = normalize_jsonl(&right, own).unwrap();
@@ -2359,9 +2719,9 @@ mod tests {
     /// 顺序与重复次数参与摘要，不能按 id 去重。
     #[test]
     fn normalize_keeps_order_and_duplicates() {
-        let own = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        let line_a = r#"{"sessionId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","text":"a"}"#;
-        let line_b = r#"{"sessionId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","text":"b"}"#;
+        let own = "session-test-id";
+        let line_a = r#"{"sessionId":"session-test-id","text":"a"}"#;
+        let line_b = r#"{"sessionId":"session-test-id","text":"b"}"#;
 
         let ab = normalize_jsonl(&format!("{line_a}\n{line_b}\n"), own).unwrap();
         let ba = normalize_jsonl(&format!("{line_b}\n{line_a}\n"), own).unwrap();
@@ -2377,7 +2737,7 @@ mod tests {
     /// 键序变化是保守差异（本工具不重排用户内容）。
     #[test]
     fn normalize_treats_key_order_change_as_difference() {
-        let own = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let own = "session-test-id";
         let a = normalize_jsonl(&format!(r#"{{"sessionId":"{own}","text":"x"}}"#), own).unwrap();
         let b = normalize_jsonl(&format!(r#"{{"text":"x","sessionId":"{own}"}}"#), own).unwrap();
         assert_ne!(a.total_digest, b.total_digest, "键序变化应保守视为差异");
@@ -2387,7 +2747,7 @@ mod tests {
     #[test]
     fn content_state_rejects_empty_invalid_and_truncated() {
         let dir = TempDir::new("content");
-        let own = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let own = "session-test-id";
 
         let missing = dir.path().join("missing.jsonl");
         assert_eq!(read_content_snapshot(&missing, own), ContentState::Missing);
@@ -2429,7 +2789,7 @@ mod tests {
     /// 全文摘要覆盖空白变化；归一化摘要不受空白影响。
     #[test]
     fn full_digest_covers_raw_bytes_while_normalized_ignores_spacing() {
-        let own = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let own = "session-test-id";
         let base = format!(r#"{{"sessionId":"{own}","text":"x"}}"#);
         let padded = format!("{{ \"sessionId\":\"{own}\", \"text\":\"x\" }}");
         let a = normalize_jsonl(&format!("{base}\n"), own).unwrap();
@@ -2445,12 +2805,15 @@ mod tests {
         );
     }
 
-    /// 摘要算法与归一化版本固定：值变化必须显式提升 normalizationVersion。
+    /// v1 摘要算法的输出必须永久稳定：新增版本只能加 v2/v3，不能改 v1 的既有结果，
+    /// 否则机器上所有存量基线会在升级瞬间失效。
     #[test]
     fn digest_is_stable_for_fixed_content() {
-        let normalized = normalize_jsonl("{\"a\":1}\n", "sess").unwrap();
+        let normalized =
+            normalize_jsonl_versioned("{\"a\":1}\n", "sess", DIGEST_VERSION_V1).unwrap();
         assert_eq!(normalized.record_count, 1);
-        assert_eq!(NORMALIZATION_VERSION, 1);
+        // 当前**写入**版本已升到 v2；存量数据仍按记录里的 v1 比对。
+        assert_eq!(NORMALIZATION_VERSION, DIGEST_VERSION_V2);
         assert_eq!(
             normalized.line_digests[0],
             "37b3e6066c98ad57f90d4c840524b677383e4bc21f1e562e1426b753eb1e08f8"
@@ -2490,6 +2853,90 @@ mod tests {
     // -----------------------------------------------------------------------
     // 关联存储
     // -----------------------------------------------------------------------
+
+    /// 基线清理：被组引用的保留，没人引用的搬走（可还原），dry-run 不动文件。
+    #[test]
+    fn prune_orphan_baselines_keeps_referenced_and_moves_the_rest() {
+        let dir = TempDir::new("prune-baselines");
+        let paths = temp_paths(&dir);
+        // 先建关联库：库里没有主文件却已有 session-links/ 内容时，load_store 会把
+        // 这些文件当成「未完成写入的痕迹」而拒绝——这是有意的保护，不是 bug。
+        // pairBases 必须指向组内真实存在的成员，否则存储层会拒绝保存（有校验）。
+        let mut group = group_with_members(
+            "g-1",
+            vec![
+                member("uid-a", "sess-1", MemberState::Active),
+                member("uid-b", "sess-2", MemberState::Active),
+            ],
+        );
+        group.pair_bases.push(PairBase {
+            member_ids: ["m-uid-a-sess-1".to_string(), "m-uid-b-sess-2".to_string()],
+            baseline_ref: "keep-me".to_string(),
+            normalization_version: DIGEST_VERSION_V2,
+        });
+        with_link_store_write(&paths, |store| {
+            store.groups.push(group.clone());
+            Ok(())
+        })
+        .unwrap();
+
+        let baselines = paths.baselines_dir();
+        std::fs::create_dir_all(&baselines).unwrap();
+        std::fs::write(baselines.join("keep-me.json"), br#"{"version":1}"#).unwrap();
+        std::fs::write(baselines.join("orphan-1.json"), vec![b'x'; 32]).unwrap();
+        std::fs::write(baselines.join("orphan-2.json"), vec![b'x'; 16]).unwrap();
+        std::fs::write(baselines.join("notes.txt"), b"not json").unwrap();
+
+        // dry-run：只统计，文件一个不动。
+        let preview = prune_orphan_baselines(&paths, false).unwrap();
+        assert_eq!(preview.orphan_files, 2);
+        assert_eq!(preview.orphan_bytes, 48);
+        assert_eq!(preview.referenced_files, 1);
+        assert_eq!(preview.moved_files, 0);
+        assert!(preview.pruned_dir.is_none());
+        assert!(baselines.join("orphan-1.json").is_file());
+
+        // 执行：孤立文件搬进 baselines-pruned/<ts>/，被引用的留下。
+        let applied = prune_orphan_baselines(&paths, true).unwrap();
+        assert_eq!(applied.moved_files, 2);
+        assert!(baselines.join("keep-me.json").is_file());
+        assert!(!baselines.join("orphan-1.json").exists());
+        assert!(!baselines.join("orphan-2.json").exists());
+        // 非 json 文件不参与清理。
+        assert!(baselines.join("notes.txt").is_file());
+        let pruned = PathBuf::from(applied.pruned_dir.expect("执行后必须给出目录"));
+        assert!(pruned.join("manifest.json").is_file());
+        assert!(pruned.join("orphan-1.json").is_file());
+    }
+
+    /// 被操作日志文本提及的 ref 也必须保留：日志是中断恢复的依据，不能只认组引用。
+    #[test]
+    fn prune_keeps_baselines_mentioned_in_operation_logs() {
+        let dir = TempDir::new("prune-baselines-ops");
+        let paths = temp_paths(&dir);
+        with_link_store_write(&paths, |store| {
+            store.groups.push(group_with_members(
+                "g-1",
+                vec![member("uid-a", "sess-1", MemberState::Active)],
+            ));
+            Ok(())
+        })
+        .unwrap();
+        let baselines = paths.baselines_dir();
+        std::fs::create_dir_all(&baselines).unwrap();
+        std::fs::write(baselines.join("in-log.json"), b"{}").unwrap();
+        let ops = paths.session_links_dir().join("operations");
+        std::fs::create_dir_all(&ops).unwrap();
+        std::fs::write(
+            ops.join("op-1.json"),
+            br#"{"baselineRef":"in-log","phase":"pending"}"#,
+        )
+        .unwrap();
+
+        let outcome = prune_orphan_baselines(&paths, false).unwrap();
+        assert_eq!(outcome.orphan_files, 0, "日志里提到过就必须保留");
+        assert!(baselines.join("in-log.json").is_file());
+    }
 
     #[test]
     fn store_initializes_missing_then_round_trips_with_revision() {
@@ -2940,7 +3387,7 @@ mod tests {
     fn baseline_inheritance_requires_verified_prefix() {
         let dir = TempDir::new("baseline-inherit");
         let paths = temp_paths(&dir);
-        let own = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let own = "session-test-id";
         let body = sample_body(own);
         let full = normalize_jsonl(&body, own).unwrap();
 
@@ -3820,7 +4267,7 @@ mod tests {
 
         // 未知 id / 路径穿越形状 / 空值一律视为过期，且不读取任何文件。
         for bad in [
-            "11111111-2222-3333-4444-555555555555",
+            "not-a-preview-token",
             "../../../../etc/passwd",
             "sess-1.json",
             "",
@@ -3954,7 +4401,7 @@ mod tests {
     fn pair_baseline_state_distinguishes_missing_from_unverifiable() {
         let dir = TempDir::new("pair-baseline-state");
         let paths = temp_paths(&dir);
-        let text = sample_body("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        let text = sample_body("session-id-for-test");
         let normalized = normalized_from(&text);
 
         let mut group = group_with_members(

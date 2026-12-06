@@ -4,6 +4,11 @@ import { toast } from "sonner";
 
 import { CodeBuddyCnIdeMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import { DemoAction } from "@/components/demo-action";
+import {
+  BulkSyncResultDialog,
+  type BulkSyncReport,
+  type BulkSyncResultItem,
+} from "@/components/bulk-sync-result-dialog";
 import { GroupDetailPanel } from "@/components/session-group-detail";
 import { SessionTreeList } from "@/components/session-tree";
 import { Button } from "@/components/ui/button";
@@ -18,13 +23,23 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { displayName } from "@/lib/account-display";
 import * as api from "@/lib/api";
-import type { AccountMeta, Session, SessionGroupClient, SessionGroupCurrentAccount, SessionGroupDetail, SessionGroupList, SessionGroupMemberDetail, SessionGroupSummary, SessionGroupUnifyPlan, SessionSyncMode, WbVariant } from "@/lib/types";
+import type { AccountMeta, Session, SessionGroupClient, SessionGroupCurrentAccount, SessionGroupDetail, SessionGroupList, SessionGroupMemberDetail, SessionGroupSummary, SessionGroupUnifyPlan, SessionSyncMode, DeletePropagationPreview, WbVariant } from "@/lib/types";
 import { CanonicalAuditDialog } from "@/components/canonical-audit-dialog";
 import { SessionSearchDialog } from "@/components/session-search-dialog";
 import { accountVariant, variantLabel } from "@/lib/variant";
 import { useAccountsStore } from "@/stores/accounts";
 
 const PAGE_SIZE = 8;
+/**
+ * 「轻量列表回填」的并发数。
+ *
+ * 注意：这里的 N 是**同时拉几个组**，不是同时扫几个文件。每个组详情会把该组
+ * 所有成员的正文各扫一遍（5 个成员 = 5 次扫描），所以实际并发扫描数约等于
+ * N × 组内成员数。机器一般/会话很大时把它调成 1，CPU 会明显降下来。
+ */
+const ENRICH_CONCURRENCY = 2;
+/** 每组之间留一点空隙，避免连续大文件扫描把 CPU 一直顶满。 */
+const ENRICH_GAP_MS = 60;
 /** 列表不超过该数量时隐藏底部分页条：一页装得下，去掉更清爽。 */
 const PAGINATION_HIDE_MAX = 4;
 const CLIENTS: { id: SessionGroupClient; title: string; description: string }[] = [
@@ -48,12 +63,15 @@ export default function SessionsPage() {
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SessionGroupDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailPending, setDetailPending] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState("all");
   const [sortOrder, setSortOrder] = useState("recent");
   const [page, setPage] = useState(1);
   const [sourceMemberId, setSourceMemberId] = useState("");
   const [addTargetId, setAddTargetId] = useState("");
+  const [deletePropagation, setDeletePropagation] = useState<DeletePropagationPreview | null>(null);
+  const [deletePropagationBusy, setDeletePropagationBusy] = useState(false);
   const [unifyPlan, setUnifyPlan] = useState<SessionGroupUnifyPlan | null>(null);
   const [unifyLoading, setUnifyLoading] = useState<string | null>(null);
   const [currentAccounts, setCurrentAccounts] = useState<SessionGroupCurrentAccount[]>([]);
@@ -63,6 +81,19 @@ export default function SessionsPage() {
   /** 列表卡片「… → 删除关联」的待确认目标；非空时展示确认框。 */
   const [deleteTarget, setDeleteTarget] = useState<SessionGroupSummary | null>(null);
   const [contentWidth, setContentWidth] = useState(0);
+  /**
+   * 是否已由用户主动加载过列表。
+   *
+   * 关联会话的列表需要扫全部会话组；本地会话多时（上万条）一进页面就自动扫，
+   * 会让人以为界面卡死。因此进入页面先不请求，由用户点「加载」再跑。
+   * 切换客户端/档位后沿用同一次授权（不需要再点一次）。
+   */
+  const [listRequested, setListRequested] = useState(false);
+  /** 批量同步进度；null 表示没在跑。 */
+  const [bulkSync, setBulkSync] = useState<{ done: number; total: number } | null>(null);
+  /** 一键同步的逐组结果：结束后弹面板，关掉即清空。 */
+  const [bulkReport, setBulkReport] = useState<BulkSyncReport | null>(null);
+  const bulkCancelRef = useRef(false);
   /** 插件侧「VS Code 运行中」的确认框：确认后执行 `run`（带 restart），取消则丢弃。 */
   const [restartPrompt, setRestartPrompt] = useState<{ actionLabel: string; run: () => Promise<void> } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -94,6 +125,7 @@ export default function SessionsPage() {
     setDetail(null);
     setDetailError(null);
     setDetailLoading(true);
+    setDetailPending(false);
     setSelectedGroupId(id);
     setAddOpen(false);
     setDetailOpen(true);
@@ -112,6 +144,8 @@ export default function SessionsPage() {
   }
   const scope = client === "codebuddyIde" ? variantScope : undefined;
   const listRequestId = useRef(0);
+  /** 回填结果缓存：同组「最后活动时间 + 成员数」不变时不重复拉详情（防翻页/切档位重复扫）。 */
+  const summaryCacheRef = useRef(new Map<string, Pick<SessionGroupSummary, "title" | "projectLabel" | "latestActivityAt" | "summaryStatus" | "summaryText" | "safeSourceMemberId" | "hasSafeSource">>());
   const detailRequestId = useRef(0);
   const previewRequestId = useRef(0);
   const contextRef = useRef({ client, scope, selectedGroupId, sourceMemberId });
@@ -141,12 +175,65 @@ export default function SessionsPage() {
     if (accounts.length === 0) void fetchAll();
   }, [accounts.length, fetchAll]);
 
+  /**
+   * 应用列表结果。整表刷新时后端返回的是**轻量行**（摘要状态为 unknown/pending），
+   * 若直接覆盖，回填 effect 会把当前页每一组都重新 `getSessionGroup` 一遍
+   * （每次都要读成员与正文预览）——这就是“刷新一下仿佛重扫所有会话”。
+   * 这里按「最后活动时间 + 成员数」判断该组确实没变时，沿用已有的摘要结果。
+   */
   const applyListResult = useCallback((result: SessionGroupList) => {
-    setGroups(result.groups);
+    setGroups((previous) => {
+      if (previous.length === 0) return result.groups;
+      const known = new Map(previous.map((item) => [item.groupId, item]));
+      return result.groups.map((item) => {
+        const old = known.get(item.groupId);
+        const lightweightRow = item.summaryStatus === "unknown" || item.summaryStatus === "pending";
+        const unchanged = old
+          && old.latestActivityAt === item.latestActivityAt
+          && old.memberCount === item.memberCount
+          && old.activeMemberCount === item.activeMemberCount;
+        if (lightweightRow && unchanged && old.summaryStatus !== "unknown" && old.summaryStatus !== "pending") {
+          return {
+            ...item,
+            summaryStatus: old.summaryStatus,
+            summaryText: old.summaryText,
+            safeSourceMemberId: old.safeSourceMemberId,
+            hasSafeSource: old.hasSafeSource,
+          };
+        }
+        return item;
+      });
+    });
     setLightweight(Boolean(result.lightweight));
     setGroupsRevision((value) => value + 1);
     setStoreStatus(result.storeStatus);
     setStoreError(result.storeError ?? null);
+  }, []);
+
+  /**
+   * 就地更新列表里的一行。写操作（同步 / 统一 / 新增 / 取消关联）后只有这一组会变，
+   * 以前一律 `reloadGroups()` 整表重扫，会把 `groupsRevision` +1 并触发「轻量列表回填」
+   * 对整页 pending 组逐个重拉详情 —— 一个操作就能引发几十次请求，越用越卡。
+   */
+  const patchGroupRow = useCallback((next: SessionGroupDetail) => {
+    setGroups((current) => current.map((item) => item.groupId === next.groupId ? {
+      ...item,
+      title: next.title,
+      projectLabel: next.projectLabel,
+      latestActivityAt: next.latestActivityAt,
+      memberCount: next.members.length,
+      activeMemberCount: next.members.filter((member) => member.linkState === "active").length,
+      accountNames: next.members.map((member) => member.accountName),
+      summaryStatus: next.summaryStatus,
+      summaryText: next.summaryText,
+      safeSourceMemberId: next.safeSourceMemberId,
+      hasSafeSource: next.hasSafeSource,
+    } : item));
+  }, []);
+
+  /** 组已不存在（取消关联到空组 / 删除关联）：从列表移除这一行，不重扫整表。 */
+  const dropGroupRow = useCallback((groupId: string) => {
+    setGroups((current) => current.filter((item) => item.groupId !== groupId));
   }, []);
 
   const reloadGroups = useCallback(async () => {
@@ -169,6 +256,11 @@ export default function SessionsPage() {
   }, [client, scope, applyListResult]);
 
   useEffect(() => {
+    // 未获得用户授权前不扫列表：直接置为空闲态，等用户点「加载」。
+    if (!listRequested) {
+      setLoading(false);
+      return;
+    }
     let live = true;
     const requestId = ++listRequestId.current;
     const key = listContextKey;
@@ -190,7 +282,7 @@ export default function SessionsPage() {
       if (live && listRequestId.current === requestId && `${contextRef.current.client}:${contextRef.current.scope ?? "all"}` === key) setLoading(false);
     });
     return () => { live = false; };
-  }, [client, scope, listContextKey, applyListResult]);
+  }, [client, scope, listContextKey, applyListResult, listRequested]);
 
   useEffect(() => {
     // 只有弹窗打开且已选中会话组才需要详情：关闭时同样进入这里，作废在途请求并停掉加载态，
@@ -215,22 +307,58 @@ export default function SessionsPage() {
     setDetail(null);
     setDetailError(null);
     setDetailLoading(true);
+    setDetailPending(false);
     previewRequestId.current += 1;
     setUnifyPlan(null);
     setUnifyLoading(null);
-    api.getSessionGroup(client, selectedGroupId, scope).then((result) => {
-      if (!live || detailRequestId.current !== requestId || `${contextRef.current.client}:${contextRef.current.scope ?? "all"}:${contextRef.current.selectedGroupId ?? "none"}` !== key) return;
+    const stale = () => !live
+      || detailRequestId.current !== requestId
+      || `${contextRef.current.client}:${contextRef.current.scope ?? "all"}:${contextRef.current.selectedGroupId ?? "none"}` !== key;
+    // 先出成员/体积，正文与矩阵随后后台校验；避免数百 MB 的组把弹窗卡成白屏。
+    api.getSessionGroup(client, selectedGroupId, scope, true).then((result) => {
+      if (stale()) return;
       setDetail(result);
       setSourceMemberId(result.safeSourceMemberId ?? "");
       setAddTargetId(result.addTargets[0]?.id ?? "");
+      setDetailLoading(false);
+      setDetailPending(true);
     }).catch((error) => {
-      if (!live || detailRequestId.current !== requestId || `${contextRef.current.client}:${contextRef.current.scope ?? "all"}:${contextRef.current.selectedGroupId ?? "none"}` !== key) return;
+      if (stale()) return;
       setDetailError(api.asError(error));
     }).finally(() => {
-      if (live && detailRequestId.current === requestId && `${contextRef.current.client}:${contextRef.current.scope ?? "all"}:${contextRef.current.selectedGroupId ?? "none"}` === key) setDetailLoading(false);
+      if (!stale()) setDetailLoading(false);
     });
     return () => { live = false; };
   }, [client, scope, selectedGroupId, detailContextKey, detailOpen]);
+
+  /**
+   * 按需校验当前组：只在用户点「开始校验内容」时扫描正文。
+   *
+   * 不再自动后台跑：最大组要 15 分钟，关掉弹窗后继续占 CPU 没有意义。
+   */
+  async function verifySelectedGroup() {
+    const groupId = selectedGroupId;
+    if (!groupId) return;
+    const key = `${client}:${scope ?? "all"}:${groupId}`;
+    const requestId = ++detailRequestId.current;
+    setDetailLoading(true);
+    setDetailError(null);
+    try {
+      const full = await api.getSessionGroup(client, groupId, scope, false);
+      if (detailRequestId.current !== requestId
+        || `${contextRef.current.client}:${contextRef.current.scope ?? "all"}:${contextRef.current.selectedGroupId ?? "none"}` !== key) return;
+      setDetail(full);
+      // 快速路径的内容尚未校验，safeSource 往往为空；完整结果回来后补默认来源，
+      // 但用户已经手动选过的不覆盖。
+      setSourceMemberId((previous) => previous || full.safeSourceMemberId || "");
+      setAddTargetId((previous) => previous || full.addTargets[0]?.id || "");
+      setDetailPending(false);
+    } catch (error) {
+      if (detailRequestId.current === requestId) setDetailError(api.asError(error));
+    } finally {
+      if (detailRequestId.current === requestId) setDetailLoading(false);
+    }
+  }
 
   const filteredGroups = useMemo(() => {
     const result = groups.filter((group) => {
@@ -246,24 +374,66 @@ export default function SessionsPage() {
 
   useEffect(() => { setPage(1); }, [statusFilter, sortOrder, client, scope]);
 
-  // 轻量列表只回填当前页可见组；翻页/刷新时作废旧请求，避免后台扫描全部组。
+  /**
+   * 轻量列表只回填当前页可见组。
+   *
+   * 三个防卡要点（2026-11-23 优化）：
+   * 1. **摘要缓存**：键为「档位:范围:组:最后活动时间:成员数」，三者不变就不重复拉详情——
+   *    翻页来回、切换档位再切回、手动刷新后都不会再扫一遍；
+   * 2. **批量提交**：结果先在 Map 里攒 4 条再 `setGroups` 一次，避免逐条 setState 触发
+   *    连续重渲染（列表越大越明显）；
+   * 3. **只扫当前页**：`visibleGroupKey` 变化才重启，且 2 个 worker 兜住并发上限。
+   */
   useEffect(() => {
+    // 同步/删除等写操作进行中时暂停回填：正在批量改数据时再并发读详情，
+    // 既抢 IO 又让「同步进度」看起来卡住。写操作结束后 actionBusy 变 false 会重启回填。
+    if (actionBusy) return;
     const visibleIds = new Set(visibleGroups.map((group) => group.groupId));
     const pending = groups.filter((group) => (group.summaryStatus === "unknown" || group.summaryStatus === "pending") && visibleIds.has(group.groupId));
     if (!lightweight || pending.length === 0) return;
+
+    const cache = summaryCacheRef.current;
+    const keyOf = (group: SessionGroupSummary) =>
+      `${client}:${scope ?? "all"}:${group.groupId}:${group.latestActivityAt}:${group.memberCount}`;
+
+    type SummaryPatch = Pick<SessionGroupSummary, "title" | "projectLabel" | "latestActivityAt"
+      | "summaryStatus" | "summaryText" | "safeSourceMemberId" | "hasSafeSource">;
+
+    // ① 先消化缓存命中项
+    const cached = new Map<string, SummaryPatch>();
+    const missed: SessionGroupSummary[] = [];
+    for (const group of pending) {
+      const hit = cache.get(keyOf(group));
+      if (hit) cached.set(group.groupId, hit);
+      else missed.push(group);
+    }
+    if (cached.size > 0) {
+      setGroups((current) => current.map((item) => cached.has(item.groupId)
+        ? { ...item, ...cached.get(item.groupId)! }
+        : item));
+    }
+    if (missed.length === 0) return;
+
     let cancelled = false;
     let cursor = 0;
+    const batch = new Map<string, SummaryPatch>();
+    const flush = () => {
+      if (batch.size === 0) return;
+      const patch = new Map(batch);
+      batch.clear();
+      setGroups((current) => current.map((item) => patch.has(item.groupId)
+        ? { ...item, ...patch.get(item.groupId)! }
+        : item));
+    };
     setEnriching(true);
-    const revision = groupsRevision;
     const worker = async () => {
       while (!cancelled) {
-        const group = pending[cursor++];
+        const group = missed[cursor++];
         if (!group) return;
         try {
           const next = await api.getSessionGroup(client, group.groupId, scope);
-          if (cancelled || groupsRevision !== revision) return;
-          setGroups((current) => current.map((item) => item.groupId === group.groupId ? {
-            ...item,
+          if (cancelled) return;
+          const summary: SummaryPatch = {
             title: next.title,
             projectLabel: next.projectLabel,
             latestActivityAt: next.latestActivityAt,
@@ -271,22 +441,34 @@ export default function SessionsPage() {
             summaryText: next.summaryText,
             safeSourceMemberId: next.safeSourceMemberId,
             hasSafeSource: next.hasSafeSource,
-          } : item));
+          };
+          if (cache.size > 200) cache.clear();
+          cache.set(keyOf(group), summary);
+          batch.set(group.groupId, summary);
+          if (batch.size >= 4) flush();
         } catch {
           // 单组确认失败保留“无法确认”，不影响其它组。
         }
+        if (!cancelled && ENRICH_GAP_MS > 0) {
+          await new Promise((resolve) => setTimeout(resolve, ENRICH_GAP_MS));
+        }
       }
     };
-    void Promise.all([worker(), worker()]).finally(() => {
-      if (!cancelled) setEnriching(false);
+    void Promise.all(
+      Array.from({ length: ENRICH_CONCURRENCY }, () => worker()),
+    ).finally(() => {
+      if (cancelled) return;
+      flush();
+      setEnriching(false);
     });
     return () => {
       cancelled = true;
+      flush();
       setEnriching(false);
     };
     // 只看当前页；groups 更新由 revision/visibleGroupKey 触发，避免每次回填重启任务。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, scope, groupsRevision, lightweight, visibleGroupKey]);
+  }, [client, scope, groupsRevision, lightweight, visibleGroupKey, actionBusy]);
 
   function changeClient(value: string) {
     const next = value as SessionGroupClient;
@@ -321,6 +503,77 @@ export default function SessionsPage() {
           error: result.status === "rejected" ? api.asError(result.reason) : null };
       }),
     });
+  }
+
+  /**
+   * 单对校验并同步：大组不必等整组矩阵。
+   *
+   * 预览接口本身会重新读取来源/目标正文并签发一次性 token；这里只做这一对，
+   * 失败或内容变化都由后端拒绝，不会用快速详情的占位状态做写判断。
+   */
+  async function syncSelectedPair(sourceMemberId: string, targetMemberId: string) {
+    if (!detail || actionBusy || sourceMemberId === targetMemberId) return;
+    setActionBusy(true);
+    try {
+      const preview = await api.previewSessionGroupPair({
+        client, groupId: detail.groupId, sourceMemberId, targetMemberId, variantScope: scope,
+      });
+      if (preview.verdict === "identical") {
+        toast.info("这两个副本内容一致，无需同步");
+        return;
+      }
+      const mode = ["fastForward", "overwrite", "unifyOverwrite"].find(
+        (candidate) => preview.availableModes.includes(candidate as SessionSyncMode),
+      ) as SessionSyncMode | undefined;
+      if (!mode || !preview.previewToken) {
+        throw new Error(preview.reason || "当前内容不支持单对同步");
+      }
+      const targetAccountId = detail.members.find((member) => member.memberId === targetMemberId)?.accountId;
+      const restart = client === "vscodeExt"
+        && Boolean(targetAccountId)
+        && await needsEditorRestart([targetAccountId!]);
+      const report = await api.syncSessionGroupPair({
+        client, groupId: detail.groupId, sourceMemberId, targetMemberId,
+        previewToken: preview.previewToken, mode, variantScope: scope,
+        ...(restart ? { restart: true } : {}),
+      });
+      notifyResult(report);
+      // 单对同步后只刷新快速详情，不再触发整组 15 分钟扫描。
+      await reloadSelectedGroup({ fast: true });
+    } catch (error) {
+      toast.error("单对同步失败", { description: api.asError(error) });
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function previewDeletePropagation() {
+    if (!detail || actionBusy || deletePropagationBusy) return;
+    setDeletePropagationBusy(true);
+    try {
+      const plan = await api.previewDeletePropagation(detail.groupId, scope);
+      setDeletePropagation(plan);
+    } catch (error) {
+      toast.error("无法预览传播删除", { description: api.asError(error) });
+    } finally {
+      setDeletePropagationBusy(false);
+    }
+  }
+
+  async function confirmDeletePropagation() {
+    const plan = deletePropagation;
+    if (!plan || !detail || plan.groupId !== detail.groupId || actionBusy) return;
+    setDeletePropagationBusy(true);
+    try {
+      const report = await api.executeDeletePropagation(plan.groupId, plan.token, scope);
+      setDeletePropagation(null);
+      toast.success(`已传播删除 ${report.deleted.length} 个副本`, { description: `备份清单：${report.backupDir}` });
+      await reloadSelectedGroup({ fast: true });
+    } catch (error) {
+      toast.error("传播删除失败", { description: api.asError(error) });
+    } finally {
+      setDeletePropagationBusy(false);
+    }
   }
 
   async function confirmUnify() {
@@ -381,6 +634,105 @@ export default function SessionsPage() {
     } finally {
       setActionBusy(false);
     }
+  }
+
+  /**
+   * 一键同步全部会话组。
+   *
+   * 串行执行、可中途取消：每组都走现有的「安全批量同步」，分叉组由后端自行跳过。
+   * 超大会话后端会返回「文件过大」类错误，这里单独归类，不混进普通失败。
+   */
+  async function syncAllGroups() {
+    if (bulkSync || actionBusy) return;
+    // 只挑「确实落后且能安全快进」的组：latest/single 无需同步，diverge 需要人工选保留项，
+    // missing/unknown/pending 无法确认，都交给后端跳过而不是在这里猜。
+    const targets = groups.filter(
+      (group) => group.hasSafeSource && group.summaryStatus === "behind",
+    );
+    if (targets.length === 0) {
+      toast.info("没有需要同步的会话组");
+      return;
+    }
+    bulkCancelRef.current = false;
+    setBulkSync({ done: 0, total: targets.length });
+    let synced = 0;
+    let skipped = 0;
+    let errors = 0;
+    let oversized = 0;
+    let cancelled = false;
+    // 逐组留痕：toast 只能报总数，「哪几组被跳过、为什么」必须能查。
+    const items: BulkSyncResultItem[] = [];
+    for (const [index, group] of targets.entries()) {
+      if (bulkCancelRef.current) {
+        cancelled = true;
+        break;
+      }
+      const label = group.title || group.groupId;
+      try {
+        const report = await api.syncSessionGroupSafeBatch(client, group.groupId, scope, false);
+        synced += report.synced.length;
+        skipped += report.skipped.length;
+        errors += report.errors.length;
+        if (report.synced.length > 0) {
+          items.push({
+            groupId: group.groupId,
+            title: label,
+            status: "synced",
+            message: `同步 ${report.synced.length} 条`,
+          });
+        }
+        // 跳过原因逐条保留：预览过期、源已变更、无法确认这类信息是用户唯一线索。
+        const skipReasons = report.skipped.map((item) => item.message).filter(Boolean);
+        if (skipReasons.length > 0) {
+          items.push({
+            groupId: `${group.groupId}-skipped`,
+            title: label,
+            status: "skipped",
+            message: skipReasons.join("；"),
+          });
+        }
+        const failReasons = report.errors.map((item) => item.error).filter(Boolean);
+        if (failReasons.length > 0) {
+          items.push({
+            groupId: `${group.groupId}-failed`,
+            title: label,
+            status: "failed",
+            message: failReasons.join("；"),
+          });
+        }
+      } catch (error) {
+        const message = api.asError(error);
+        const tooLarge = message.includes("过大") || message.includes("超过校验上限");
+        if (tooLarge) oversized += 1;
+        else errors += 1;
+        items.push({
+          groupId: group.groupId,
+          title: label,
+          status: tooLarge ? "oversized" : "failed",
+          message,
+        });
+      }
+      setBulkSync({ done: index + 1, total: targets.length });
+    }
+    setBulkSync(null);
+    await reloadGroups();
+    setBulkReport({
+      items,
+      synced,
+      skipped,
+      errors,
+      oversized,
+      cancelled,
+      total: targets.length,
+    });
+    const summary = `同步 ${synced} 条，跳过 ${skipped} 条`;
+    const extra = [
+      oversized > 0 ? `${oversized} 组超大未同步` : "",
+      errors > 0 ? `${errors} 组失败` : "",
+      cancelled ? "已取消" : "",
+    ].filter(Boolean).join("，");
+    if (errors > 0) toast.warning(summary, { description: extra || undefined });
+    else toast.success(summary, { description: extra || undefined });
   }
 
   async function syncSafeBatch() {
@@ -456,6 +808,37 @@ export default function SessionsPage() {
     }
   }
 
+  /**
+   * 把某个成员的会话归属迁移到当前登录账号（零拷贝）。
+   *
+   * 与复制不同：不产生副本、磁盘不增加；迁移后来源账号里不再显示这条会话。
+   * 后端会拒绝同账号 / 已软删 / 属于关联组 / 已登记云端映射，并返回原因。
+   */
+  async function moveMemberToCurrentAccount(member: SessionGroupMemberDetail) {
+    const current = currentAccounts.find((item) => item.variant === member.variant);
+    if (!current?.uid) {
+      toast.error("迁移失败", { description: "无法确认当前账号的登录态，请刷新后重试" });
+      return;
+    }
+    setActionBusy(true);
+    try {
+      const outcome = await api.moveSessionOwner({
+        variant: member.variant,
+        sourceUid: member.uid,
+        targetUid: current.uid,
+        sessionId: member.sessionId,
+      });
+      toast.success(`已迁移「${outcome.title || member.accountName}」到本账号`, {
+        description: "正文未复制，磁盘占用不变；该账号里已不再显示这条会话",
+      });
+      await reloadSelectedGroup();
+    } catch (error) {
+      toast.error("迁移失败", { description: api.asError(error) });
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
   async function unlinkMember(member: SessionGroupMemberDetail) {
     if (actionBusy) {
       const error = new Error("请等待当前操作完成");
@@ -483,7 +866,7 @@ export default function SessionsPage() {
         setSelectedGroupId(null);
         setDetail(null);
         setDetailError(null);
-        await reloadGroups();
+        dropGroupRow(groupId);
       } else {
         toast.success(`已取消「${member.accountName}」的关联`);
         await reloadSelectedGroup();
@@ -511,7 +894,7 @@ export default function SessionsPage() {
         setDetail(null);
         setDetailError(null);
       }
-      await reloadGroups();
+      dropGroupRow(group.groupId);
     } catch (error) {
       // 失败时保留确认框，方便直接重试。
       toast.error("删除关联失败", { description: api.asError(error) });
@@ -520,28 +903,46 @@ export default function SessionsPage() {
     }
   }
 
-  async function reloadSelectedGroup() {
+  /**
+   * 刷新当前打开的会话组。
+   *
+   * `refreshList` 默认 **false**：写操作（同步/新增/解除关联）后只需要更新这一组。
+   * 早先这里无条件 `await reloadGroups()`，导致每次同步都要重扫整张列表；
+   * 而列表重扫会把 `groupsRevision` +1 → 触发「轻量列表回填」effect 对当前页
+   * **所有** pending 组逐个重新 `getSessionGroup`（每次都要读成员与正文预览），
+   * 于是「同步一次 = 全量刷新 + N 次详情请求」，表现为重复刷新、越用越卡。
+   * 现在的做法：拿回这一组的详情后，只就地替换 `groups` 中对应的那一行。
+   * 需要整表刷新时由调用方显式传 `{ refreshList: true }`（顶部「刷新」按钮 / 新增关联）。
+   */
+  async function reloadSelectedGroup(options: { refreshList?: boolean; fast?: boolean } = {}) {
     const key = `${client}:${scope ?? "all"}:${selectedGroupId ?? "none"}`;
     // An operation may finish after the user selected another group/client.
     if (`${contextRef.current.client}:${contextRef.current.scope ?? "all"}:${contextRef.current.selectedGroupId ?? "none"}` !== key || !selectedGroupId) return;
     const requestId = ++detailRequestId.current;
     setDetailLoading(true);
+    setDetailPending(false);
     setDetailError(null);
     previewRequestId.current += 1;
     setUnifyPlan(null);
     setUnifyLoading(null);
-    await reloadGroups();
-    if (`${contextRef.current.client}:${contextRef.current.scope ?? "all"}:${contextRef.current.selectedGroupId ?? "none"}` !== key) return;
-    if (!selectedGroupId) return;
+    if (options.refreshList) {
+      await reloadGroups();
+      if (`${contextRef.current.client}:${contextRef.current.scope ?? "all"}:${contextRef.current.selectedGroupId ?? "none"}` !== key) return;
+      if (!selectedGroupId) return;
+    }
     try {
-      const next = await api.getSessionGroup(client, selectedGroupId, scope);
+      const next = await api.getSessionGroup(client, selectedGroupId, scope, options.fast === true);
       if (`${contextRef.current.client}:${contextRef.current.scope ?? "all"}:${contextRef.current.selectedGroupId ?? "none"}` !== key || detailRequestId.current !== requestId) return;
       setDetail(next);
+      setDetailPending(options.fast === true);
       setSourceMemberId(next.safeSourceMemberId ?? sourceMemberId);
       setAddTargetId(next.addTargets[0]?.id ?? "");
       previewRequestId.current += 1;
       setUnifyPlan(null);
       setUnifyLoading(null);
+      // 只替换这一行：同步后列表里需要变的也就是标题/时间/成员数/摘要状态，
+      // 不必整表重扫（也不动 groupsRevision，避免触发回填 effect 重启）。
+      patchGroupRow(next);
     } catch (error) {
       if (`${contextRef.current.client}:${contextRef.current.scope ?? "all"}:${contextRef.current.selectedGroupId ?? "none"}` === key && detailRequestId.current === requestId) setDetailError(api.asError(error));
     } finally {
@@ -555,11 +956,12 @@ export default function SessionsPage() {
       currentAccounts={currentAccounts}
       setSourceMemberId={setSourceMemberId}
       addTargetId={addTargetId} setAddTargetId={setAddTargetId}
-      unifyPlan={unifyPlan} unifyLoading={unifyLoading} setUnifyPlan={setUnifyPlan} busy={actionBusy || detailLoading || !!detailError}
-      error={detailError} loading={detailLoading} onClose={closeDetail}
+      unifyPlan={unifyPlan} unifyLoading={unifyLoading} setUnifyPlan={setUnifyPlan} busy={actionBusy || detailLoading || detailPending || !!detailError}
+      error={detailError} loading={detailLoading} contentPending={detailPending} onVerify={() => void verifySelectedGroup()} onPairSync={syncSelectedPair} onPreviewDeletePropagation={() => void previewDeletePropagation()} onConfirmDeletePropagation={confirmDeletePropagation} deletePropagation={deletePropagation} deletePropagationBusy={deletePropagationBusy} onDismissDeletePropagation={() => setDeletePropagation(null)} onClose={closeDetail}
       onRetry={() => { setDetailError(null); void reloadSelectedGroup(); }}
       onPrepareUnify={prepareUnify} onConfirmUnify={confirmUnify} onBatchSync={syncSafeBatch} onAdd={addMember}
       onUnlinkMember={unlinkMember}
+      onMoveToCurrentAccount={moveMemberToCurrentAccount}
       addOpen={addOpen} setAddOpen={setAddOpen} fullPage={false}
     />
   );
@@ -582,8 +984,13 @@ export default function SessionsPage() {
             <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
               <SessionSearchDialog variant={variantScope} />
               <CanonicalAuditDialog variant={variantScope} />
-              <Button variant="outline" size="sm" className="shrink-0" onClick={() => void (selectedGroupId ? reloadSelectedGroup() : reloadGroups())} disabled={loading || detailLoading}><RefreshCw className={loading ? "animate-spin" : undefined} />刷新</Button>
-              <AddLinkedSessionDialog client={client} disabled={loading} onDone={() => void (selectedGroupId ? reloadSelectedGroup() : reloadGroups())} requestRestartConfirm={(actionLabel, run) => setRestartPrompt({ actionLabel, run })} />
+              {bulkSync ? (
+                <Button variant="outline" size="sm" className="shrink-0" onClick={() => { bulkCancelRef.current = true; }}><Loader2 className="animate-spin" />同步中 {bulkSync.done}/{bulkSync.total}</Button>
+              ) : (
+                <Button variant="outline" size="sm" className="shrink-0" onClick={() => void syncAllGroups()} disabled={loading || detailLoading || actionBusy || !listRequested}><RefreshCw />同步全部</Button>
+              )}
+              <Button variant="outline" size="sm" className="shrink-0" onClick={() => void (selectedGroupId ? reloadSelectedGroup({ refreshList: true }) : reloadGroups())} disabled={loading || detailLoading}><RefreshCw className={loading ? "animate-spin" : undefined} />刷新</Button>
+              <AddLinkedSessionDialog client={client} disabled={loading} onDone={() => void (selectedGroupId ? reloadSelectedGroup({ refreshList: true }) : reloadGroups())} requestRestartConfirm={(actionLabel, run) => setRestartPrompt({ actionLabel, run })} />
             </div>
           </div>
           <Tabs value={client} onValueChange={changeClient} className="mt-4">
@@ -616,7 +1023,7 @@ export default function SessionsPage() {
           </div>
           {(storeStatus === "unavailable" || storeError) && <p role="status" className="mb-3 rounded-lg border border-amber-500/30 p-3 text-sm text-muted-foreground">{storeError ?? "关联组存储暂不可用，当前只展示可读取的数据。"}</p>}
           {loadError && <div role="alert" className="mb-3 rounded-lg border border-destructive/30 p-3 text-sm text-destructive">{loadError}<Button variant="outline" size="sm" className="ml-2" onClick={() => void reloadGroups()}>重试</Button></div>}
-          {loading ? <GroupSkeleton /> : filteredGroups.length === 0 ? <div className="flex min-h-56 flex-col items-center justify-center rounded-xl border border-dashed p-6 text-center"><Layers3 className="size-7 text-muted-foreground" /><h3 className="mt-3 text-sm font-medium">{groups.length === 0 ? "还没有关联会话组" : "没有符合条件的会话"}</h3><p className="mt-2 text-sm text-muted-foreground">{groups.length === 0 ? "从账号切换时复制会话后，关联组会显示在这里。" : "试试其它筛选条件。"}</p></div> : <div className={`grid min-w-0 gap-3 ${contentWidth >= 600 ? "grid-cols-2" : "grid-cols-1"}`}>{visibleGroups.map((group) => <SessionGroupCard key={group.key} group={group} confirming={lightweight && enriching} selected={group.groupId === selectedGroupId} onSelect={() => openDetail(group.groupId)} onRequestDelete={() => setDeleteTarget(group)} />)}</div>}
+          {!listRequested ? <div className="flex min-h-56 flex-col items-center justify-center rounded-xl border border-dashed p-6 text-center"><Layers3 className="size-7 text-muted-foreground" /><h3 className="mt-3 text-sm font-medium">未加载关联会话</h3><p className="mt-2 max-w-md text-sm text-muted-foreground">会话较多时，扫描全部关联组会占用一段时间。为避免一进入页面就卡顿，这里改为按需加载；点击下方按钮开始。</p><Button className="mt-4" onClick={() => setListRequested(true)}><RefreshCw />加载关联会话</Button></div> : loading ? <GroupSkeleton /> : filteredGroups.length === 0 ? <div className="flex min-h-56 flex-col items-center justify-center rounded-xl border border-dashed p-6 text-center"><Layers3 className="size-7 text-muted-foreground" /><h3 className="mt-3 text-sm font-medium">{groups.length === 0 ? "还没有关联会话组" : "没有符合条件的会话"}</h3><p className="mt-2 text-sm text-muted-foreground">{groups.length === 0 ? "从账号切换时复制会话后，关联组会显示在这里。" : "试试其它筛选条件。"}</p></div> : <div className={`grid min-w-0 gap-3 ${contentWidth >= 600 ? "grid-cols-2" : "grid-cols-1"}`}>{visibleGroups.map((group) => <SessionGroupCard key={group.key} group={group} confirming={lightweight && enriching} selected={group.groupId === selectedGroupId} onSelect={() => openDetail(group.groupId)} onRequestDelete={() => setDeleteTarget(group)} />)}</div>}
           {!loading && filteredGroups.length > PAGINATION_HIDE_MAX && <div className="mt-6 flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground"><span>显示 {(currentPage - 1) * PAGE_SIZE + 1}–{Math.min(currentPage * PAGE_SIZE, filteredGroups.length)}，共 {filteredGroups.length} 个会话</span><nav aria-label="会话分页" className="flex flex-wrap items-center gap-1.5"><Button variant="outline" size="icon" className="size-8" aria-label="上一页" disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}><ChevronLeft /></Button>{pages.map((value, index) => <span key={value} className="flex items-center gap-1.5">{index > 0 && value - pages[index - 1] > 1 && <span>…</span>}<Button variant={value === currentPage ? "default" : "outline"} className={`size-8 p-0 ${value === currentPage ? "bg-brand text-brand-foreground hover:bg-brand/90" : ""}`} aria-label={`第 ${value} 页`} aria-current={value === currentPage ? "page" : undefined} onClick={() => setPage(value)}>{value}</Button></span>)}<Button variant="outline" size="icon" className="size-8" aria-label="下一页" disabled={currentPage >= pageCount} onClick={() => setPage(currentPage + 1)}><ChevronRight /></Button></nav></div>}
         </section>
       </div>
@@ -656,6 +1063,13 @@ export default function SessionsPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      <BulkSyncResultDialog
+        report={bulkReport}
+        onOpenChange={(open) => {
+          if (!open) setBulkReport(null);
+        }}
+        onSync={() => void reloadGroups()}
+      />
     </div>
   );
 }
@@ -873,31 +1287,55 @@ function AddLinkedSessionDialog({ client, disabled, onDone, requestRestartConfir
     const copyId = ++copyRequestId.current;
     setBusy(true);
     try {
-      const report = await api.copySessionsCross(sourceAccount.id, targetAccountId, [...selected]);
+      let report = await api.copySessionsCross(sourceAccount.id, targetAccountId, [...selected]);
+      const badLineErrors = (report.errors ?? []).filter((item) => item.error.includes("坏行"));
+      if (badLineErrors.length > 0) {
+        const confirmed = window.confirm(
+          `有 ${badLineErrors.length} 个会话因正文含坏行未复制。\n\n` +
+            "确认后继续：坏行会原样保留在副本里，不会丢弃或改写；每一条都会在结果中列出。\n" +
+            "如果坏行来自正文本身，建议先在源会话里修复后再复制。",
+        );
+        if (confirmed) {
+          report = await api.copySessionsCross(sourceAccount.id, targetAccountId, [...selected], true);
+        }
+      }
       const copied = report.copied?.length ?? 0;
       const alreadyLinked = report.alreadyLinked?.length ?? 0;
+      const skippedDeleted = report.skippedDeleted?.length ?? 0;
       const errors = report.errors ?? [];
+      const badLines = (report.copied ?? []).flatMap((item) => item.badLines ?? []);
       const targetName = targetAccount ? displayName(targetAccount) : "目标账号";
       // 同一份报告可能同时含已复制、已存在与失败项：各分支各自提示，互不隐藏。
       if (copied > 0) toast.success(`已复制 ${copied} 个会话到「${targetName}」并建立关联`);
+      if (badLines.length > 0) {
+        toast.warning(`已保留 ${badLines.length} 条坏行`, {
+          description: badLines
+            .slice(0, 3)
+            .map((line) => `第 ${line.line} 行：${line.error}`)
+            .join("；"),
+        });
+      }
       if (alreadyLinked > 0) toast.info(`「${targetName}」已存在 ${alreadyLinked} 个会话的副本，未重复复制`);
+      if (skippedDeleted > 0) {
+        toast.info(`${skippedDeleted} 个会话在「${targetName}」已删除，按设置跳过复制`);
+      }
       if (errors.length > 0) {
-        const allFailed = copied === 0 && alreadyLinked === 0;
+        const allFailed = copied === 0 && alreadyLinked === 0 && skippedDeleted === 0;
         toast.error(allFailed ? "复制失败" : "部分会话复制失败", {
           description: errors.map((item) => `${sessions.find((session) => session.id === item.id)?.title || item.id}：${item.error}`).join("；"),
         });
       }
       if (report.needsRecovery) toast.error("会话操作待恢复", { description: "已保留恢复所需材料。" });
-      if (copied === 0 && alreadyLinked === 0 && errors.length === 0 && !report.needsRecovery) {
+      if (copied === 0 && alreadyLinked === 0 && skippedDeleted === 0 && errors.length === 0 && !report.needsRecovery) {
         toast.error("复制并关联失败", report.error ? { description: report.error } : undefined);
       }
       // 关窗换代后，结果已经提示过；不要把新打开的弹窗关掉，也不要清掉新一次执行的 busy。
       if (copyRequestId.current !== copyId) {
-        if (copied > 0 || alreadyLinked > 0) onDone();
+        if (copied > 0 || alreadyLinked > 0 || skippedDeleted > 0) onDone();
         return;
       }
-      // 有成功复制，或没有 errors 的已存在副本：关闭并刷新。纯失败留在弹窗。
-      if (copied > 0 || (alreadyLinked > 0 && errors.length === 0)) {
+      // 有成功复制，或没有 errors 的已存在/已删除跳过项：关闭并刷新。纯失败留在弹窗。
+      if (copied > 0 || ((alreadyLinked > 0 || skippedDeleted > 0) && errors.length === 0)) {
         requestId.current += 1;
         setSessionsLoading(false);
         setOpen(false);

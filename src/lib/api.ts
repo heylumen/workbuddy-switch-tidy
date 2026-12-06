@@ -16,6 +16,8 @@ import type {
   CheckinLog,
   CheckinResult,
   CreditExpiry,
+  DeletePropagationPreview,
+  DeletePropagationResult,
   CreditStatistics,
   DisplayField,
   TokenStatistics,
@@ -29,6 +31,7 @@ import type {
   OAuthStartResult,
   RateLimitConfig,
   RateLimitHookStatus,
+  SyncDeleteConfig,
   RateLimitsPayload,
   RotateLog,
   RotateStatus,
@@ -74,7 +77,7 @@ const DEMO_READ_COMMANDS = new Set([
   "get_checkin_logs", "get_auto_rotate_config", "rotate_status", "get_rotate_logs",
   "get_github_config", "check_update", "get_launch_at_login_enabled", "switch_progress",
   "get_travel_status", "get_auto_travel_config", "get_rate_limits",
-  "get_rate_limit_hook_status", "get_rate_limit_config",
+  "get_rate_limit_hook_status", "get_rate_limit_config", "env_check",
 ]);
 
 export function isDemoMode(): boolean {
@@ -160,12 +163,21 @@ const ROUTES: Record<string, Route> = {
   export_session_markdown: { method: "POST", path: "/api/sessions/export-markdown" },
   account_merge_scan: { method: "POST", path: "/api/accounts/merge-scan" },
   account_merge_apply: { method: "POST", path: "/api/accounts/merge-apply" },
+  env_check: { method: "GET", path: "/api/env-check" },
   storage_scan: { method: "POST", path: "/api/storage/scan" },
+  storage_ownership_audit: { method: "POST", path: "/api/storage/ownership-audit" },
   storage_orphan_scan: { method: "POST", path: "/api/storage/orphan-scan" },
   storage_orphan_trash: { method: "POST", path: "/api/storage/orphan-trash" },
+  session_recover_plan: { method: "POST", path: "/api/session/recover-plan" },
+  session_recover_execute: { method: "POST", path: "/api/session/recover-execute" },
+  session_purge_execute: { method: "POST", path: "/api/session/purge-execute" },
+  session_handoff: { method: "POST", path: "/api/session/handoff" },
   storage_move_to_trash: { method: "POST", path: "/api/storage/move-to-trash" },
   storage_restore_trash: { method: "POST", path: "/api/storage/restore-trash" },
   storage_purge_trash: { method: "POST", path: "/api/storage/purge-trash" },
+  storage_trim_plan: { method: "POST", path: "/api/storage/trim-plan" },
+  storage_trim_batch: { method: "POST", path: "/api/storage/trim-batch" },
+  storage_restore_trim: { method: "POST", path: "/api/storage/restore-trim" },
   list_duplicate_hides: { method: "POST", path: "/api/sessions/duplicate-hides" },
   restore_duplicate_hide: { method: "POST", path: "/api/sessions/restore-duplicate-hide" },
   session_links_preview: { method: "POST", path: "/api/session-links/preview" },
@@ -182,6 +194,7 @@ const ROUTES: Record<string, Route> = {
   vscode_restart_precheck: { method: "POST", path: "/api/vscode-ext/restart-precheck" },
   unlink_session_group_member: { method: "POST", path: "/api/session-groups/unlink" },
   delete_session_group: { method: "POST", path: "/api/session-groups/delete" },
+  move_session_owner: { method: "POST", path: "/api/session-groups/move-owner" },
   get_checkin_status: { method: "GET", path: "/api/checkin/status" },
   get_credit_expiry: { method: "POST", path: "/api/credits" },
   get_credit_statistics: { method: "GET", path: "/api/credits/stats" },
@@ -193,6 +206,10 @@ const ROUTES: Record<string, Route> = {
   uninstall_rate_limit_hook: { method: "POST", path: "/api/rate-limits/uninstall-hook" },
   get_rate_limit_config: { method: "GET", path: "/api/rate-limits/config" },
   save_rate_limit_config: { method: "POST", path: "/api/rate-limits/config" },
+  get_sync_delete_config: { method: "GET", path: "/api/session/sync-delete/config" },
+  save_sync_delete_config: { method: "POST", path: "/api/session/sync-delete/config" },
+  preview_delete_propagation: { method: "POST", path: "/api/session-groups/delete-propagation/preview" },
+  execute_delete_propagation: { method: "POST", path: "/api/session-groups/delete-propagation/execute" },
   checkin: { method: "POST", path: "/api/checkin" },
   checkin_all: { method: "POST", path: "/api/checkin/all" },
   get_auto_checkin_config: { method: "GET", path: "/api/checkin/config" },
@@ -574,6 +591,8 @@ export function importAccounts(fileText: string, indexes: number[]): Promise<Imp
 export function switchAccount(args: {
   accountId: string;
   restart?: boolean;
+  /** 归属迁移（零拷贝）：切换时把这些会话的 owner 改到目标账号，不产生副本。 */
+  moveOwnerSessionIds?: string[];
   copySessionIds?: string[];
   syncSelections?: SessionSyncSelection[];
 }): Promise<SwitchResult> {
@@ -589,6 +608,10 @@ export function switchProgress(): Promise<{ running: boolean; progress: string |
 export function listSessions(variant?: WbVariant): Promise<{
   sessions: Session[];
   current: string | null;
+  /** 后端生效的「单会话复制上限」字节数（界面不要自己写死）。 */
+  copyLimitBytes?: number;
+  /** 后端生效的「单次复制总量上限」字节数。 */
+  copyTotalLimitBytes?: number;
 }> {
   return call("list_sessions", variantArgs(variant));
 }
@@ -610,8 +633,9 @@ export function listAccountSessions(accountId: string, client?: SessionGroupClie
 export function copySessions(
   targetAccountId: string,
   sessionIds: string[],
+  allowBadLines = false,
 ): Promise<SessionCopyReport & { variant?: WbVariant }> {
-  return call("copy_sessions", { targetAccountId, sessionIds });
+  return call("copy_sessions", { targetAccountId, sessionIds, allowBadLines });
 }
 
 /**
@@ -624,8 +648,14 @@ export function copySessionsCross(
   sourceAccountId: string,
   targetAccountId: string,
   sessionIds: string[],
+  allowBadLines = false,
 ): Promise<SessionCopyReport & { variant?: WbVariant }> {
-  return call("copy_sessions_cross", { sourceAccountId, targetAccountId, sessionIds });
+  return call("copy_sessions_cross", {
+    sourceAccountId,
+    targetAccountId,
+    sessionIds,
+    allowBadLines,
+  });
 }
 
 /**
@@ -674,8 +704,8 @@ export function listSessionGroups(client: SessionGroupClient, variantScope?: WbV
   return call("list_session_groups", { client, ...(variantScope ? { variantScope } : {}) });
 }
 
-export function getSessionGroup(client: SessionGroupClient, groupId: string, variantScope?: WbVariant): Promise<SessionGroupDetail> {
-  return call("get_session_group", { client, groupId, ...(variantScope ? { variantScope } : {}) });
+export function getSessionGroup(client: SessionGroupClient, groupId: string, variantScope?: WbVariant, fast = false): Promise<SessionGroupDetail> {
+  return call("get_session_group", { client, groupId, fast, ...(variantScope ? { variantScope } : {}) });
 }
 
 export function previewSessionGroupPair(args: {
@@ -756,6 +786,21 @@ export function vscodeRestartPrecheck(targetAccountIds: string[]): Promise<{ req
  *
  * `groupRemoved` 表示移除后组内已无成员，该组已被删除。
  */
+/**
+ * 迁移会话归属：把会话改到另一个账号。
+ *
+ * 零拷贝 —— 正文留在原处，只改数据库里的 user_id，因此**不占额外磁盘**。
+ * 后端会拒绝：同账号、已软删、属于关联组、已登记云端映射。
+ */
+export function moveSessionOwner(args: {
+  variant: WbVariant;
+  sourceUid: string;
+  targetUid: string;
+  sessionId: string;
+}): Promise<{ sessionId: string; title: string }> {
+  return call("move_session_owner", args as unknown as Record<string, unknown>);
+}
+
 export function unlinkSessionGroupMember(args: {
   client: SessionGroupClient;
   groupId: string;
@@ -892,6 +937,28 @@ export function saveRateLimitConfig(config: RateLimitConfig): Promise<RateLimitC
   return call("save_rate_limit_config", {
     config: config as unknown as Record<string, unknown>,
   });
+}
+
+/** 同步删除状态开关：开启必须带二次确认。 */
+export function getSyncDeleteConfig(): Promise<SyncDeleteConfig> {
+  return call("get_sync_delete_config");
+}
+
+export function saveSyncDeleteConfig(
+  enabled: boolean,
+  confirmed = false,
+): Promise<SyncDeleteConfig> {
+  return call("save_sync_delete_config", { config: { enabled, confirmed } });
+}
+
+/** B-16：预览跨账号传播软删（只读）。 */
+export function previewDeletePropagation(groupId: string, variantScope?: WbVariant): Promise<DeletePropagationPreview> {
+  return call("preview_delete_propagation", { groupId, ...(variantScope ? { variantScope } : {}) });
+}
+
+/** B-16：带预览 token 执行传播。 */
+export function executeDeletePropagation(groupId: string, token: string, variantScope?: WbVariant): Promise<DeletePropagationResult> {
+  return call("execute_delete_propagation", { groupId, token, ...(variantScope ? { variantScope } : {}) });
 }
 
 export function checkin(accountId: string): Promise<CheckinResult> {
@@ -1337,6 +1404,82 @@ export function storagePurgeTrash(olderThanDays: number) {
   }>;
 }
 
+/** 一个可截断的关联组：已按可释放空间排序。 */
+export interface StorageTrimCandidate {
+  groupId: string;
+  title: string;
+  members: number;
+  beforeBytes: number;
+  freedBytes: number;
+  /** 会被截断的副本份数（每组保留 1 份完整）。 */
+  toTrim: number;
+}
+
+/** 批量截断计划（只读测算）。 */
+export interface StorageTrimPlan {
+  variant: string;
+  budgetGb: number;
+  keepLines: number;
+  candidates: StorageTrimCandidate[];
+  pickedBytes: number;
+  freedBytes: number;
+  skippedExisting: number;
+  skippedDivergent: number;
+  skippedNothing: number;
+  /** 近期仍在被写的组（默认 15 分钟窗口）：正在用的对话不截断。 */
+  skippedActive: number;
+  /** 单组计划失败而跳过的数量（不静默吞掉）。 */
+  skippedOthers: number;
+  advice: string;
+}
+
+/** 执行结果：一个批次一个可回滚目录。 */
+export interface StorageTrimOutcome {
+  dir: string;
+  groups: number;
+  trimmed: number;
+  freedBytes: number;
+  skippedGroups: number;
+  details: [string, string, number, number][];
+  advice: string;
+  /** 本次是否重新拉起了客户端（closeClient 生效时）。 */
+  relaunched?: boolean;
+}
+
+export interface StorageRestoreTrimOutcome {
+  restored: number;
+  /** 截断后又被继续写过（哈希不符）而未覆盖的条数。 */
+  changedOnDisk: number;
+  missingBackup: number;
+}
+
+/** 只读测算本批可截断的组。 */
+export function storageTrimPlan(
+  variant: "cn" | "ai",
+  budgetGb: number,
+  turns: number,
+): Promise<StorageTrimPlan> {
+  return call("storage_trim_plan", { variant, budgetGb, turns });
+}
+
+/** 执行截断（先备份原件，整批可回滚）。`closeClient` 会先关客户端再执行。 */
+export function storageTrimBatch(args: {
+  variant: "cn" | "ai";
+  groupIds: string[];
+  turns: number;
+  closeClient: boolean;
+}): Promise<StorageTrimOutcome> {
+  return call("storage_trim_batch", args);
+}
+
+/** 按批次目录整批回滚。 */
+export function storageRestoreTrim(
+  variant: "cn" | "ai",
+  dir: string,
+): Promise<StorageRestoreTrimOutcome> {
+  return call("storage_restore_trim", { variant, dir });
+}
+
 export interface AccountMergeItem {
   id: string;
   label: string;
@@ -1376,6 +1519,80 @@ export function accountMergeApply(
   }>;
 }
 
+export interface RecoverableSession {
+  sessionId: string;
+  title: string;
+  userId: string;
+  deletedAt: number;
+  bodyBytes: number;
+}
+
+export interface RecoverPlan {
+  variant: string;
+  sessions: RecoverableSession[];
+  missingBody: number;
+  bodyBytes: number;
+  advice: string;
+}
+
+export interface RecoverOutcome {
+  restored: number;
+  skipped: number;
+  dbBackup: string;
+}
+
+export interface PurgeOutcome {
+  dir: string;
+  moved: number;
+  bytes: number;
+  skipped: number;
+  advice: string;
+}
+
+export interface HandoffPlan {
+  sessionId: string;
+  fullBytes: number;
+  tailBytes: number;
+  turns: number;
+  ratio: number;
+  groupId?: string;
+  members: number;
+  advice: string;
+}
+
+export interface HandoffBrief {
+  sessionId: string;
+  title: string;
+  turns: number;
+  markdown: string;
+}
+
+export interface HandoffConflict {
+  targetSessionId: string;
+  title: string;
+  otherGroup: string;
+  sourceGroup: string;
+  advice: string;
+}
+
+export interface HandoffShape {
+  sessionId: string;
+  beforeBytes: number;
+  afterBytes: number;
+  briefPath: string;
+}
+
+export interface HandoffResult {
+  executed: boolean;
+  plan: HandoffPlan;
+  brief: HandoffBrief;
+  conflict?: HandoffConflict | null;
+  copyReport?: Record<string, unknown>;
+  shape?: HandoffShape;
+  sourceUid: string;
+  targetUid: string;
+}
+
 export interface OrphanBodyScan {
   ok: boolean;
   count: number;
@@ -1386,12 +1603,117 @@ export interface OrphanBodyScan {
   reason?: string;
 }
 
+/** 一类体积统计（归属体检用）。 */
+export interface OwnershipBucket {
+  files: number;
+  bytes: number;
+}
+
+/** 「只在本地」样本：id 与 uid 只给前缀，够定位又不整串外露。 */
+export interface LocalOnlySample {
+  sizeBytes: number;
+  idPrefix: string;
+  ownerPrefix: string;
+  title: string;
+  updatedAt: number;
+}
+
+/**
+ * 归属体检结果：多少正文云端还有（丢了能回来）、多少只在本地（丢了就没了）。
+ *
+ * 判据来自客户端自己的数据：正文文件 + `edge-sync-mapping*.db` 的登记行；
+ * 有映射只代表「云端有这个会话」，不代表内容已完整上传。
+ */
+export interface StorageOwnershipReport {
+  variant: string;
+  scannedFiles: number;
+  totalBytes: number;
+  cloudBacked: OwnershipBucket;
+  localOnly: OwnershipBucket;
+  localTrashed: OwnershipBucket;
+  orphan: OwnershipBucket;
+  /** 侧边栏可见性五档：与云端映射/只在本地正交。旧后端可能不返回。 */
+  sidebarVisibility?: {
+    liveWithBody: number;
+    liveMissingBody: number;
+    trashedWithBody: number;
+    trashedMissingBody: number;
+    orphanBody: number;
+  };
+  /** 未删除但本地没有正文的会话数：客户端能看到、内容不在本地，属真异常。 */
+  dbOnlyLive: number;
+  /** 已进回收站且正文也不在的会话行数：正常残留，仅作对照。 */
+  dbOnlyTrashed: number;
+  mappingDbs: { file: string; rows: number; readable: boolean }[];
+  localOnlyTop: LocalOnlySample[];
+  verdict: string;
+}
+
+/** 一条环境变量体检结果：原始值 vs 实际生效值。 */
+export interface EnvCheckEntry {
+  name: string;
+  raw: string | null;
+  effective: string;
+  /** default / applied / clamped / invalid */
+  status: "default" | "applied" | "clamped" | "invalid";
+  note: string;
+}
+
+export interface EnvCheckReport {
+  entries: EnvCheckEntry[];
+  warnings: string[];
+}
+
+/** 只读环境变量体检：上限被夹取/回落时能看见原因。 */
+export function envCheck(): Promise<EnvCheckReport> {
+  return call("env_check");
+}
+
+/** 只读归属体检：不修改、不删除任何文件。 */
+export function storageOwnershipAudit(variant: "cn" | "ai"): Promise<StorageOwnershipReport> {
+  return call("storage_ownership_audit", { variant });
+}
+
 /** 只读扫描「已删除会话的正文残留」。 */
 export function storageOrphanScan(variant: "cn" | "ai"): Promise<OrphanBodyScan> {
   return call("storage_orphan_scan", { variant });
 }
 
 /** 把残留正文移入回收站（多文件条目，可整条恢复；需先退出客户端）。 */
+export function sessionRecoverPlan(variant: "cn" | "ai"): Promise<RecoverPlan> {
+  return call("session_recover_plan", { variant });
+}
+
+export function sessionRecoverExecute(
+  variant: "cn" | "ai",
+  sessionIds: string[],
+): Promise<RecoverOutcome> {
+  return call("session_recover_execute", { variant, sessionIds });
+}
+
+export function sessionPurgeExecute(
+  variant: "cn" | "ai",
+  sessionIds: string[],
+): Promise<PurgeOutcome> {
+  return call("session_purge_execute", { variant, sessionIds });
+}
+
+export function sessionHandoff(
+  sourceAccountId: string,
+  targetAccountId: string,
+  sessionId: string,
+  turns: number,
+  execute: boolean,
+): Promise<HandoffResult> {
+  return call("session_handoff", {
+    sourceAccountId,
+    targetAccountId,
+    sessionId,
+    turns,
+    execute,
+  });
+}
+
 export function storageOrphanTrash(variant: "cn" | "ai") {
   return call("storage_orphan_trash", { variant }) as Promise<{
     ok: boolean;
@@ -1414,6 +1736,7 @@ export function exportSessionMarkdown(
   bytes?: number;
   fileName?: string;
   readError?: string | null;
+  badLines?: { line: number; byteOffset: number; error: string }[];
   reason?: string;
 }> {
   return call("export_session_markdown", { accountId, sessionId, title });

@@ -1542,7 +1542,7 @@ fn scan_sources(scope: ScanScope) -> Vec<Resolved> {
     //
     // 早期按 PRD D1「与 CN IDE 真身重复记录同一次 429」而**不扫**，但该结论在当前版本不成立：
     // 实测 2026-09-27 那次 429（`code=6004`、「您的使用量已超出频率限制」、`modelId=deepseek-v4.1-flash`、
-    // `conversationId=d8231a1e…`）**只**出现在这里，两个 IDE 的 exthost 树里没有 —— 不扫就整条漏掉。
+    // `conversationId=<redacted>…`）**只**出现在这里，两个 IDE 的 exthost 树里没有 —— 不扫就整条漏掉。
     // 万一某次事件两边都记了，最终的 (账号, 模型) 聚合会把它们并成一条（`hitCount` 累加），不会重复展示。
     //
     // 归因与两个 IDE 同源：日志内有 `[PulseServiceLifecycle] Auth session changed: … uid=` 鉴权行，

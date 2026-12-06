@@ -21,9 +21,10 @@ use serde_json::{json, Value};
 use wb_switch_core::modules::{
     account, account_memory, account_merge, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide,
     codebuddy_ide, codebuddy_ide_session, codebuddy_ide_session_sync, config, credit_usage,
-    credits, export_import, jetbrains, limits, notifications, oauth, process, rate_limit_events,
-    rate_limit_hook, refresh, rotate, session, session_groups, session_link, storage, switch,
-    token_stats, travel, update, variant::WbVariant, vscode_ext, vscode_session,
+    credits, delete_propagation, env_check, export_import, jetbrains, limits, notifications, oauth,
+    process, rate_limit_events, rate_limit_hook, refresh, rotate, session, session_groups,
+    session_handoff, session_link, session_recover, storage, storage_ownership, storage_trim,
+    switch, token_stats, travel, update, variant::WbVariant, vscode_ext, vscode_session,
     vscode_session_sync,
 };
 
@@ -187,9 +188,24 @@ fn routes() -> Router {
         )
         .route("/api/accounts/merge-scan", post(api_account_merge_scan))
         .route("/api/accounts/merge-apply", post(api_account_merge_apply))
+        .route("/api/env-check", get(api_env_check))
         .route("/api/storage/scan", post(api_storage_scan))
+        .route(
+            "/api/storage/ownership-audit",
+            post(api_storage_ownership_audit),
+        )
         .route("/api/storage/orphan-scan", post(api_storage_orphan_scan))
         .route("/api/storage/orphan-trash", post(api_storage_orphan_trash))
+        .route("/api/session/recover-plan", post(api_session_recover_plan))
+        .route(
+            "/api/session/recover-execute",
+            post(api_session_recover_execute),
+        )
+        .route(
+            "/api/session/purge-execute",
+            post(api_session_purge_execute),
+        )
+        .route("/api/session/handoff", post(api_session_handoff))
         .route(
             "/api/storage/move-to-trash",
             post(api_storage_move_to_trash),
@@ -199,6 +215,9 @@ fn routes() -> Router {
             post(api_storage_restore_trash),
         )
         .route("/api/storage/purge-trash", post(api_storage_purge_trash))
+        .route("/api/storage/trim-plan", post(api_storage_trim_plan))
+        .route("/api/storage/trim-batch", post(api_storage_trim_batch))
+        .route("/api/storage/restore-trim", post(api_storage_restore_trim))
         .route(
             "/api/sessions/duplicate-hides",
             post(api_list_duplicate_hides),
@@ -244,6 +263,10 @@ fn routes() -> Router {
         )
         .route("/api/session-groups/delete", post(api_delete_session_group))
         .route(
+            "/api/session-groups/move-owner",
+            post(api_move_session_owner),
+        )
+        .route(
             "/api/session-groups/copy-linked",
             post(api_copy_linked_sessions),
         )
@@ -268,6 +291,18 @@ fn routes() -> Router {
         .route(
             "/api/rate-limits/config",
             get(api_rate_limit_config).post(api_save_rate_limit_config),
+        )
+        .route(
+            "/api/session/sync-delete/config",
+            get(api_sync_delete_config).post(api_save_sync_delete_config),
+        )
+        .route(
+            "/api/session-groups/delete-propagation/preview",
+            post(api_preview_delete_propagation),
+        )
+        .route(
+            "/api/session-groups/delete-propagation/execute",
+            post(api_execute_delete_propagation),
         )
         .route("/api/checkin", post(api_checkin))
         .route("/api/checkin/all", post(api_checkin_all))
@@ -412,6 +447,13 @@ fn is_loopback_origin(origin: &str) -> bool {
 
 fn json_ok(v: Value) -> Response {
     Json(v).into_response()
+}
+
+fn json_ok_result(value: serde_json::Result<Value>) -> Response {
+    match value {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error.to_string(), StatusCode::BAD_REQUEST),
+    }
 }
 
 fn json_err(e: String, code: StatusCode) -> Response {
@@ -994,6 +1036,16 @@ async fn api_switch(Json(body): Json<Value>) -> Response {
         .get("restart")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    // 归属迁移（零拷贝）优先于复制：界面默认用迁移，复制是显式选项。
+    let move_ids: Vec<String> = body
+        .get("moveOwnerSessionIds")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
     let copy_ids: Vec<String> = body
         .get("copySessionIds")
         .and_then(|v| v.as_array())
@@ -1027,6 +1079,7 @@ async fn api_switch(Json(body): Json<Value>) -> Response {
             Some(&progress),
             &account_id,
             restart,
+            &move_ids,
             &copy_ids,
             &sync_selections,
         )
@@ -1060,8 +1113,17 @@ async fn api_sessions(RawQuery(query): RawQuery) -> Response {
             "sessions": session::list_sessions_for_user(variant, &uid),
             "current": uid,
             "variant": variant.as_str(),
+            // 生效的复制限额：界面不要自己写死常量，后端改默认值时提示才不会失真。
+            "copyLimitBytes": session::copy_max_bytes(),
+            "copyTotalLimitBytes": session::copy_total_max_bytes(),
         })),
-        None => json_ok(json!({ "sessions": [], "current": null, "variant": variant.as_str() })),
+        None => json_ok(json!({
+            "sessions": [],
+            "current": null,
+            "variant": variant.as_str(),
+            "copyLimitBytes": session::copy_max_bytes(),
+            "copyTotalLimitBytes": session::copy_total_max_bytes(),
+        })),
     }
 }
 
@@ -1119,8 +1181,16 @@ async fn api_copy_sessions(Json(body): Json<Value>) -> Response {
     };
     // 档位取目标账号自身（源 uid 也从该档位的登录态读）。
     let variant = account::variant_of(&target);
+    let allow_bad_lines = body
+        .get("allowBadLines")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     // 与桌面端同形：直接返回 core 的复制报告（copied / alreadyLinked / errors / needsRecovery）。
-    let mut report = match session::copy_sessions_for_switch(&target, &session_ids) {
+    let mut report = match session::copy_sessions_for_switch_with_bad_lines(
+        &target,
+        &session_ids,
+        allow_bad_lines,
+    ) {
         Ok(report) => report,
         Err(error) => {
             return json_err(error, StatusCode::BAD_REQUEST);
@@ -1495,6 +1565,13 @@ async fn api_account_merge_apply(Json(body): Json<Value>) -> Response {
     ))
 }
 
+/// GET /api/env-check —— 环境变量体检：上限的原始值 vs 实际生效值。
+///
+/// 只读：让用户能看见「我设的变量为什么没生效」（非法值一律静默回落默认）。
+async fn api_env_check() -> Response {
+    json_ok(serde_json::to_value(env_check::check()).unwrap_or_else(|_| json!({})))
+}
+
 /// POST /api/storage/scan —— 存储占用扫描。
 async fn api_storage_scan(Json(body): Json<Value>) -> Response {
     let variant = match body.get("variant").and_then(|v| v.as_str()).unwrap_or("cn") {
@@ -1502,6 +1579,21 @@ async fn api_storage_scan(Json(body): Json<Value>) -> Response {
         _ => WbVariant::Cn,
     };
     json_ok(storage::scan_storage(variant))
+}
+
+/// POST /api/storage/ownership-audit —— 归属体检：多少正文云端还有、多少只在本地。
+///
+/// 只读：打开数据库用只读连接，文件只读元数据。回答「真清空本地会丢什么」。
+async fn api_storage_ownership_audit(Json(body): Json<Value>) -> Response {
+    let variant = match body.get("variant").and_then(|v| v.as_str()).unwrap_or("cn") {
+        "ai" => WbVariant::Ai,
+        _ => WbVariant::Cn,
+    };
+    let paths = session::SessionPaths::for_variant(variant);
+    match storage_ownership::audit_ownership(&paths, variant, 10) {
+        Ok(report) => json_ok(serde_json::to_value(&report).unwrap_or_else(|_| json!({}))),
+        Err(reason) => json_err(reason, StatusCode::BAD_REQUEST),
+    }
 }
 
 /// POST /api/storage/orphan-scan —— 已删除会话的正文残留（只读）。
@@ -1520,6 +1612,89 @@ async fn api_storage_orphan_trash(Json(body): Json<Value>) -> Response {
         _ => WbVariant::Cn,
     };
     json_ok(storage::trash_orphan_bodies(variant))
+}
+
+fn variant_from_body(body: &Value) -> WbVariant {
+    match body.get("variant").and_then(|v| v.as_str()).unwrap_or("cn") {
+        "ai" => WbVariant::Ai,
+        _ => WbVariant::Cn,
+    }
+}
+
+fn session_ids_from_body(body: &Value) -> Vec<String> {
+    body.get("sessionIds")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// POST /api/session/recover-plan —— 列出正文仍在的已删除会话。
+async fn api_session_recover_plan(Json(body): Json<Value>) -> Response {
+    let variant = variant_from_body(&body);
+    let paths = session::SessionPaths::for_variant(variant);
+    match session_recover::plan_recover(&paths, variant) {
+        Ok(plan) => json_ok_result(serde_json::to_value(plan)),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// POST /api/session/recover-execute —— 恢复已删除会话；客户端运行中由 core 拒绝。
+async fn api_session_recover_execute(Json(body): Json<Value>) -> Response {
+    let variant = variant_from_body(&body);
+    let ids = session_ids_from_body(&body);
+    let paths = session::SessionPaths::for_variant(variant);
+    match session_recover::execute_recover(&paths, variant, &ids, process::is_workbuddy_running) {
+        Ok(outcome) => json_ok_result(serde_json::to_value(outcome)),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// POST /api/session/purge-execute —— 把已删除会话正文搬入备份目录（第一阶段）。
+async fn api_session_purge_execute(Json(body): Json<Value>) -> Response {
+    let variant = variant_from_body(&body);
+    let ids = session_ids_from_body(&body);
+    let paths = session::SessionPaths::for_variant(variant);
+    match session_recover::execute_purge(&paths, variant, &ids) {
+        Ok(outcome) => json_ok_result(serde_json::to_value(outcome)),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// POST /api/session/handoff —— 接续副本预览/执行（目标账号已存在冲突时拒绝）。
+async fn api_session_handoff(Json(body): Json<Value>) -> Response {
+    let source_id = body
+        .get("sourceAccountId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let target_id = body
+        .get("targetAccountId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let session_id = body.get("sessionId").and_then(Value::as_str).unwrap_or("");
+    let turns = body
+        .get("turns")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(3);
+    let execute = body
+        .get("execute")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let Some(source) = account::find_account(source_id) else {
+        return json_err("源账号不存在".to_string(), StatusCode::BAD_REQUEST);
+    };
+    let Some(target) = account::find_account(target_id) else {
+        return json_err("目标账号不存在".to_string(), StatusCode::BAD_REQUEST);
+    };
+    match session_handoff::handoff_to_account(&source, &target, session_id, turns, execute) {
+        Ok(result) => json_ok(result),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
 }
 
 /// POST /api/storage/move-to-trash —— 类别整体移入回收站。
@@ -1548,6 +1723,124 @@ async fn api_storage_purge_trash(Json(body): Json<Value>) -> Response {
         .and_then(|v| v.as_u64())
         .unwrap_or(30) as u32;
     json_ok(storage::purge_trash(days))
+}
+
+/// POST /api/storage/trim-plan —— 只读测算本批可截断的组（预算 GB + 保留轮次）。
+async fn api_storage_trim_plan(Json(body): Json<Value>) -> Response {
+    let variant = match body.get("variant").and_then(|v| v.as_str()).unwrap_or("cn") {
+        "ai" => WbVariant::Ai,
+        _ => WbVariant::Cn,
+    };
+    let budget_gb = body
+        .get("budgetGb")
+        .and_then(Value::as_f64)
+        .unwrap_or(12.0)
+        .clamp(0.1, 512.0);
+    let turns = body
+        .get("turns")
+        .and_then(Value::as_u64)
+        .unwrap_or(3)
+        .clamp(1, 200) as usize;
+    let paths = session::SessionPaths::for_variant(variant);
+    match storage_trim::plan_trim_batch(
+        &paths,
+        variant,
+        budget_gb,
+        storage_trim::TrimPolicy {
+            turns,
+            max_lines: 0,
+        },
+    ) {
+        Ok(plan) => json_ok(serde_json::to_value(&plan).unwrap_or_else(|_| json!({}))),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// POST /api/storage/trim-batch —— 执行截断。
+///
+/// `closeClient=true` 时先关客户端再搬（客户端正在读这些正文），完成后重新拉起。
+/// 执行前 core 会再判一次「客户端是否在运行」，所以这个开关不是唯一防线。
+async fn api_storage_trim_batch(Json(body): Json<Value>) -> Response {
+    let variant = match body.get("variant").and_then(|v| v.as_str()).unwrap_or("cn") {
+        "ai" => WbVariant::Ai,
+        _ => WbVariant::Cn,
+    };
+    let turns = body
+        .get("turns")
+        .and_then(Value::as_u64)
+        .unwrap_or(3)
+        .clamp(1, 200) as usize;
+    let close_client = body
+        .get("closeClient")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let group_ids: Vec<String> = body
+        .get("groupIds")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if group_ids.is_empty() {
+        return json_err("没有指定要截断的组".to_string(), StatusCode::BAD_REQUEST);
+    }
+    if close_client {
+        if let Err(error) = process::close_workbuddy(variant, 20) {
+            return json_err(
+                format!("关闭客户端失败，本次未执行：{error}"),
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    }
+    let paths = session::SessionPaths::for_variant(variant);
+    let result = storage_trim::execute_trim_batch(
+        &paths,
+        variant,
+        &group_ids,
+        storage_trim::TrimPolicy {
+            turns,
+            max_lines: 0,
+        },
+        process::is_workbuddy_running,
+    );
+    // 无论成败都把客户端拉回来：用户是被我们关掉的，不能让他自己去开。
+    let relaunched = if close_client {
+        process::launch_workbuddy(variant, None).is_ok()
+    } else {
+        false
+    };
+    match result {
+        Ok(outcome) => {
+            let mut value = serde_json::to_value(&outcome).unwrap_or_else(|_| json!({}));
+            value["relaunched"] = json!(relaunched);
+            json_ok(value)
+        }
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// POST /api/storage/restore-trim —— 按批次目录整批回滚。
+async fn api_storage_restore_trim(Json(body): Json<Value>) -> Response {
+    let variant = match body.get("variant").and_then(|v| v.as_str()).unwrap_or("cn") {
+        "ai" => WbVariant::Ai,
+        _ => WbVariant::Cn,
+    };
+    let dir = body
+        .get("dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if dir.is_empty() {
+        return json_err("缺少批次目录".to_string(), StatusCode::BAD_REQUEST);
+    }
+    let paths = session::SessionPaths::for_variant(variant);
+    match storage_trim::restore_trim(&paths, std::path::Path::new(dir)) {
+        Ok(outcome) => json_ok(serde_json::to_value(&outcome).unwrap_or_else(|_| json!({}))),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
 }
 
 /// POST /api/sessions/hide-exact-subgroup —— 只软隐藏「完全相同子组」的别名，正文保留。
@@ -1699,7 +1992,16 @@ async fn api_copy_sessions_cross(Json(body): Json<Value>) -> Response {
         return json_err("目标账号不存在".to_string(), StatusCode::BAD_REQUEST);
     };
     let target_variant = account::variant_of(&target);
-    let mut report = match session::copy_sessions_cross(&source, &target, &session_ids) {
+    let allow_bad_lines = body
+        .get("allowBadLines")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut report = match session::copy_sessions_cross_with_bad_lines(
+        &source,
+        &target,
+        &session_ids,
+        allow_bad_lines,
+    ) {
         Ok(report) => report,
         Err(error) => {
             return json_err(error, StatusCode::BAD_REQUEST);
@@ -1827,7 +2129,13 @@ async fn api_get_session_group(Json(body): Json<Value>) -> Response {
         Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
     };
     let group_id = body.get("groupId").and_then(Value::as_str).unwrap_or("");
-    match session_groups::detail(client, scope, group_id) {
+    let fast = body.get("fast").and_then(Value::as_bool).unwrap_or(false);
+    let result = if fast {
+        session_groups::detail_fast(client, scope, group_id)
+    } else {
+        session_groups::detail(client, scope, group_id)
+    };
+    match result {
         Ok(value) => json_ok(value),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }
@@ -2017,6 +2325,27 @@ async fn api_vscode_restart_precheck(Json(body): Json<Value>) -> Response {
 }
 
 /// 取消关联：只解除管理关系，不触碰账号内的会话内容。
+/// 迁移会话归属：把会话改到另一个账号（零拷贝，不产生副本）。
+async fn api_move_session_owner(Json(body): Json<Value>) -> Response {
+    let variant = body.get("variant").and_then(Value::as_str).unwrap_or("");
+    let source_uid = body.get("sourceUid").and_then(Value::as_str).unwrap_or("");
+    let target_uid = body.get("targetUid").and_then(Value::as_str).unwrap_or("");
+    let session_id = body.get("sessionId").and_then(Value::as_str).unwrap_or("");
+    let parsed = match session_groups::parse_variant_scope(Some(variant)) {
+        Ok(Some(value)) => value,
+        Ok(None) => return json_err("缺少档位（cn / ai）".to_string(), StatusCode::BAD_REQUEST),
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
+    let paths = session::SessionPaths::for_variant(parsed);
+    match session::move_session_owner_at(&paths, parsed, source_uid, target_uid, session_id) {
+        Ok(outcome) => json_ok(json!({
+            "sessionId": outcome.session_id,
+            "title": outcome.title,
+        })),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
 async fn api_unlink_session_group_member(Json(body): Json<Value>) -> Response {
     let (client, scope) = match session_group_request(&body) {
         Ok(value) => value,
@@ -2208,6 +2537,46 @@ async fn api_save_rate_limit_config(Json(body): Json<Value>) -> Response {
     }
 }
 
+async fn api_sync_delete_config() -> Response {
+    json_ok(config::load_sync_delete_config())
+}
+
+/// POST /api/session/sync-delete/config —— 保存同步删除开关；启用需二次确认。
+async fn api_save_sync_delete_config(Json(body): Json<Value>) -> Response {
+    let submitted = body.get("config").unwrap_or(&body);
+    let enabled = submitted
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let confirmed = submitted
+        .get("confirmed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match config::set_sync_delete_enabled(enabled, confirmed) {
+        Ok(cfg) => json_ok(cfg),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn api_preview_delete_propagation(Json(body): Json<Value>) -> Response {
+    let group_id = body.get("groupId").and_then(Value::as_str).unwrap_or("");
+    let variant = WbVariant::parse(body.get("variantScope").and_then(Value::as_str));
+    match delete_propagation::preview_delete_propagation(variant, group_id) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn api_execute_delete_propagation(Json(body): Json<Value>) -> Response {
+    let group_id = body.get("groupId").and_then(Value::as_str).unwrap_or("");
+    let token = body.get("token").and_then(Value::as_str).unwrap_or("");
+    let variant = WbVariant::parse(body.get("variantScope").and_then(Value::as_str));
+    match delete_propagation::execute_delete_propagation(variant, group_id, token) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
 async fn api_checkin(Json(body): Json<Value>) -> Response {
     let id = body.get("accountId").and_then(|v| v.as_str()).unwrap_or("");
     let Some(acc) = account::find_account(id) else {
@@ -2292,7 +2661,7 @@ async fn api_refresh_token(Json(body): Json<Value>) -> Response {
     let Some(acc) = account::find_account(id) else {
         return json_err("账号不存在".to_string(), StatusCode::BAD_REQUEST);
     };
-    json_ok(refresh::refresh_account_token(acc).await)
+    json_ok(refresh::refresh_account_token_forced(acc).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -2697,6 +3066,41 @@ mod tests {
         );
     }
 
+    /// `/api/env-check` 必须真的返回体检报告：这是设置页「当前生效上限」面板的数据源。
+    /// 只读接口，用站内路由直接跑，不启动后台任务。
+    #[tokio::test]
+    async fn env_check_route_returns_entries() {
+        let request = Request::builder()
+            .uri("/api/env-check")
+            .header(header::HOST, "127.0.0.1")
+            .header(header::COOKIE, "wb_webui_token=test-token")
+            .body(Body::empty())
+            .unwrap();
+        let response = router_with_token("test-token".to_string())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("必须是 JSON");
+        let entries = value["entries"].as_array().expect("entries 必须是数组");
+        assert!(
+            entries.len() >= 8,
+            "应覆盖全部数值上限，实际 {}",
+            entries.len()
+        );
+        // 每条都必须带四态之一，否则界面无法上色。
+        for entry in entries {
+            let status = entry["status"].as_str().unwrap_or("");
+            assert!(
+                ["default", "applied", "clamped", "invalid"].contains(&status),
+                "非法状态：{status}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn webui_token_is_required_for_api() {
         async fn status(headers: Option<&str>) -> StatusCode {
@@ -2722,6 +3126,38 @@ mod tests {
         assert_ne!(
             status(Some("wb_webui_token=test-token")).await,
             StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// 截断接口的输入闸门：没给组、没给目录都必须 400。
+    ///
+    /// 这两个接口都会动文件，绝不能「参数缺失就默认处理全部」——那是最容易出事故的默认值，
+    /// 一旦注入到这里，界面上的空勾选就会变成整库截断。
+    #[tokio::test]
+    async fn trim_endpoints_reject_empty_arguments() {
+        async fn post(path: &'static str, body: serde_json::Value) -> StatusCode {
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::HOST, "127.0.0.1")
+                .header(header::COOKIE, "wb_webui_token=test-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            router_with_token("test-token".to_string())
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+        }
+
+        assert_eq!(
+            post("/api/storage/trim-batch", json!({ "groupIds": [] })).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post("/api/storage/restore-trim", json!({})).await,
+            StatusCode::BAD_REQUEST
         );
     }
 
@@ -2754,12 +3190,12 @@ mod tests {
     #[test]
     fn web_checkin_status_keeps_account_identity() {
         let item = checkin_status_item(
-            &json!({"id": "account-1", "email": "user@example.com"}),
+            &json!({"id": "account-1", "email": "fixture-user"}),
             json!({"ok": true, "todayCheckedIn": true}),
         );
 
         assert_eq!(item["accountId"], "account-1");
-        assert_eq!(item["email"], "user@example.com");
+        assert_eq!(item["email"], "fixture-user");
         assert_eq!(item["todayCheckedIn"], true);
         assert_eq!(item["variant"], "cn");
     }

@@ -30,8 +30,15 @@ const AI_AUTH_FILE_NAME: &str = "workbuddy-desktop-ai.info";
 const CN_DATA_ROOT: &str = ".workbuddy";
 const AI_DATA_ROOT: &str = ".workbuddy-ai";
 
-const CN_WINDOWS_IMAGES: [&str; 1] = ["WorkBuddy"];
-const AI_WINDOWS_IMAGES: [&str; 1] = ["WorkBuddyAI"];
+/// Windows 客户端进程名（可执行文件主名，不带 `.exe`）。
+///
+/// 必须覆盖**同一产品的不同打包名**：5.12.3 的桌面端主进程叫 `WorkBuddy-app.exe`
+/// （安装路径 `<dir>/versions/<ver>/WorkBuddy-app.exe`），只认 `WorkBuddy` 会让
+/// 「运行中保护」静默失效——本机实测 6 个 `WorkBuddy-app.exe` 在跑，`status` 却报「未运行」，
+/// 于是在客户端活着的时候也允许搬正文/切账号。多列一个名字最坏只是多一次 tasklist 查询。
+const CN_WINDOWS_IMAGES: [&str; 2] = ["WorkBuddy", "WorkBuddy-app"];
+/// 国际版同理；`WorkBuddyAI-app` 是对称命名的预置项（本机未装国际版，未实测）。
+const AI_WINDOWS_IMAGES: [&str; 2] = ["WorkBuddyAI", "WorkBuddyAI-app"];
 
 const CN_MACOS_APPS: [&str; 1] = ["WorkBuddy.app"];
 const AI_MACOS_APPS: [&str; 1] = ["WorkBuddy AI.app"];
@@ -335,6 +342,21 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 进程名必须覆盖同一产品的不同打包名：5.12.3 桌面端主进程是 `WorkBuddy-app.exe`。
+    /// 这条用例锁的是「只认 WorkBuddy.exe → 运行中保护静默失效」那次真实事故。
+    #[test]
+    fn windows_image_names_cover_packaged_variants() {
+        let cn = WbVariant::Cn.windows_image_names();
+        assert!(cn.contains(&"WorkBuddy"), "{cn:?}");
+        assert!(
+            cn.contains(&"WorkBuddy-app"),
+            "缺少 5.12.3 的打包名，会让运行中探测返回「未运行」：{cn:?}"
+        );
+        let ai = WbVariant::Ai.windows_image_names();
+        assert!(ai.contains(&"WorkBuddyAI"), "{ai:?}");
+        assert!(ai.contains(&"WorkBuddyAI-app"), "{ai:?}");
+    }
+
     #[test]
     fn parse_is_backward_compatible() {
         assert_eq!(WbVariant::parse(None), WbVariant::Cn);
@@ -479,11 +501,11 @@ mod tests {
 
         assert_eq!(
             WbVariant::Cn.windows_image_names(),
-            ["WorkBuddy"].as_slice()
+            ["WorkBuddy", "WorkBuddy-app"].as_slice()
         );
         assert_eq!(
             WbVariant::Ai.windows_image_names(),
-            ["WorkBuddyAI"].as_slice()
+            ["WorkBuddyAI", "WorkBuddyAI-app"].as_slice()
         );
         assert_eq!(
             WbVariant::Cn.macos_app_names(),

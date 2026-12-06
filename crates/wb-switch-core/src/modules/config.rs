@@ -136,6 +136,10 @@ pub fn rate_limit_config_file() -> PathBuf {
     store_dir().join("rate_limit_config.json")
 }
 
+pub fn sync_delete_config_file() -> PathBuf {
+    store_dir().join("sync_delete_config.json")
+}
+
 pub fn official_usage_cache_file() -> PathBuf {
     store_dir().join("official_usage_cache.json")
 }
@@ -755,6 +759,90 @@ pub fn set_rate_limit_hook_opt_out_at(path: &Path, opt_out: bool) -> std::io::Re
     cfg["hookOptOut"] = json!(opt_out);
     save_rate_limit_config_at(path, &cfg)?;
     Ok(load_rate_limit_config_at(path))
+}
+
+// ---------------------------------------------------------------------------
+// 同步删除状态（B-16）
+// ---------------------------------------------------------------------------
+
+// 是否启用「目标账号已删除的副本不再被复制复活」。
+// 默认关闭：开启会改变复制/切号对既有账号数据的含义，必须由用户在设置页二次确认。
+#[cfg(test)]
+thread_local! {
+    static TEST_SYNC_DELETE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn set_test_sync_delete(value: Option<bool>) {
+    TEST_SYNC_DELETE.with(|cell| cell.set(value));
+}
+
+pub fn default_sync_delete_config() -> Value {
+    json!({ "enabled": false })
+}
+
+pub fn load_sync_delete_config_at(path: &Path) -> Value {
+    let mut cfg = default_sync_delete_config();
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
+            if let Some(value) = map.get("enabled").and_then(Value::as_bool) {
+                cfg["enabled"] = json!(value);
+            }
+        }
+    }
+    cfg
+}
+
+pub fn load_sync_delete_config() -> Value {
+    load_sync_delete_config_at(&sync_delete_config_file())
+}
+
+pub fn save_sync_delete_config_at(path: &Path, cfg: &Value) -> std::io::Result<()> {
+    let mut merged = default_sync_delete_config();
+    if let Some(value) = cfg.get("enabled").and_then(Value::as_bool) {
+        merged["enabled"] = json!(value);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let content = serde_json::to_string_pretty(&merged).unwrap_or_default();
+    atomic_write(path, &content)
+}
+
+/// 设置同步删除开关。**开启必须带二次确认**；关闭不需要。
+pub fn set_sync_delete_enabled(enabled: bool, confirmed: bool) -> Result<Value, String> {
+    set_sync_delete_enabled_at(&sync_delete_config_file(), enabled, confirmed)
+}
+
+pub(crate) fn set_sync_delete_enabled_at(
+    path: &Path,
+    enabled: bool,
+    confirmed: bool,
+) -> Result<Value, String> {
+    if enabled && !confirmed {
+        return Err("启用「同步删除状态」需要二次确认".to_string());
+    }
+    let mut cfg = load_sync_delete_config_at(path);
+    cfg["enabled"] = json!(enabled);
+    cfg["updatedAt"] = json!(now_ms());
+    save_sync_delete_config_at(path, &cfg)
+        .map_err(|error| format!("保存同步删除设置失败：{error}"))?;
+    Ok(load_sync_delete_config_at(path))
+}
+
+pub fn sync_delete_enabled() -> bool {
+    // 单测默认关闭：不读真实用户配置，避免「用户开了开关 → 测试行为跟着变」。
+    #[cfg(test)]
+    {
+        TEST_SYNC_DELETE.with(|cell| cell.get()).unwrap_or(false)
+    }
+    #[cfg(not(test))]
+    {
+        load_sync_delete_config()
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1717,8 +1805,8 @@ mod tests {
             json!({"accountId": "a", "email": "same", "result": "already", "ts": day + 1, "marker": "a-old"}),
             json!({"accountId": "b", "email": "same", "result": "already", "ts": day + 2, "marker": "b"}),
             json!({"accountId": "a", "email": "same", "result": "already", "ts": day + 3, "marker": "a-new"}),
-            json!({"email": "legacy@example.com", "result": "already", "ts": day + 4, "marker": "legacy-old"}),
-            json!({"email": "legacy@example.com", "result": "already", "ts": day + 5, "marker": "legacy-new"}),
+            json!({"email": "legacy-account", "result": "already", "ts": day + 4, "marker": "legacy-old"}),
+            json!({"email": "legacy-account", "result": "already", "ts": day + 5, "marker": "legacy-new"}),
             json!({"result": "already", "ts": day + 6, "marker": "no-identity"}),
         ];
 
@@ -1735,10 +1823,10 @@ mod tests {
     fn checkin_log_identity_namespaces_stable_ids_and_legacy_email_fallbacks() {
         let day = local_timestamp_ms(2026, 8, 20, 12);
         let logs = vec![
-            json!({"accountId": "same@example.com", "email": "display", "result": "already", "ts": day + 1, "marker": "stable-old"}),
-            json!({"email": "same@example.com", "result": "already", "ts": day + 2, "marker": "legacy-old"}),
-            json!({"accountId": "same@example.com", "email": "display", "result": "already", "ts": day + 3, "marker": "stable-new"}),
-            json!({"email": "same@example.com", "result": "already", "ts": day + 4, "marker": "legacy-new"}),
+            json!({"accountId": "same-account", "email": "display", "result": "already", "ts": day + 1, "marker": "stable-old"}),
+            json!({"email": "same-account", "result": "already", "ts": day + 2, "marker": "legacy-old"}),
+            json!({"accountId": "same-account", "email": "display", "result": "already", "ts": day + 3, "marker": "stable-new"}),
+            json!({"email": "same-account", "result": "already", "ts": day + 4, "marker": "legacy-new"}),
         ];
 
         let normalized = normalize_checkin_logs(&logs, day + 10);
@@ -1872,13 +1960,12 @@ mod tests {
 
     #[test]
     fn parse_workbuddy_exe_cache_json_reads_exe() {
-        let path = parse_workbuddy_exe_cache_json(
-            r#"{ "exe": "D:\\Users\\tester\\AppData\\Local\\Programs\\WorkBuddy\\WorkBuddy.exe" }"#,
-        )
-        .expect("valid cache");
+        let path =
+            parse_workbuddy_exe_cache_json(r#"{ "exe": "D:\\WorkBuddyData\\App\\WorkBuddy.exe" }"#)
+                .expect("valid cache");
         assert_eq!(
             path.to_string_lossy(),
-            r"D:\Users\tester\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe"
+            r"D:\WorkBuddyData\App\WorkBuddy.exe"
         );
     }
 
@@ -2284,5 +2371,45 @@ mod tests {
                 "字段 {key} 未进入白名单，保存时会被静默丢弃"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod sync_delete_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "wb-sync-delete-{name}-{}-{}.json",
+            std::process::id(),
+            now_ms()
+        ))
+    }
+
+    #[test]
+    fn defaults_to_disabled() {
+        let path = temp_path("default");
+        let cfg = load_sync_delete_config_at(&path);
+        assert_eq!(cfg["enabled"], json!(false));
+    }
+
+    #[test]
+    fn enabling_without_second_confirmation_is_rejected_and_not_written() {
+        let path = temp_path("reject");
+        let error = set_sync_delete_enabled_at(&path, true, false).unwrap_err();
+        assert!(error.contains("二次确认"), "{error}");
+        assert!(!path.exists(), "拒绝时不得写入配置文件");
+    }
+
+    #[test]
+    fn enabling_with_confirmation_persists_and_can_be_disabled() {
+        let path = temp_path("enable");
+        let enabled = set_sync_delete_enabled_at(&path, true, true).unwrap();
+        assert_eq!(enabled["enabled"], json!(true));
+        assert_eq!(load_sync_delete_config_at(&path)["enabled"], json!(true));
+        let disabled = set_sync_delete_enabled_at(&path, false, false).unwrap();
+        assert_eq!(disabled["enabled"], json!(false));
+        let _ = std::fs::remove_file(path);
     }
 }

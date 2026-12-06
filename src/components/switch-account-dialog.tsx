@@ -18,8 +18,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SessionSyncSection, type SessionLinksMeta } from "@/components/session-sync-section";
 import { SessionTreeList } from "@/components/session-tree";
+import { cn } from "@/lib/utils";
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
+import { formatBytes } from "@/lib/format-bytes";
+import { deriveHandoffHints } from "@/lib/handoff-hints";
 import { accountVariant, variantAppName } from "@/lib/variant";
 import type {
   AccountMeta,
@@ -58,6 +61,23 @@ function tabCount(count: number) {
  */
 const LIST_MIN_H = "min-h-[min(7.5rem,26vh)]";
 
+/**
+ * 单次复制的总量上限（20 GB），与后端 `WB_SWITCH_COPY_TOTAL_MAX_GB` 默认值一致。
+ *
+ * 这里只做**提前提示**：真正的闸门在后端。改了后端默认值要同步改这里，
+ * 否则会出现「界面没提示、提交才被拒绝」的错配。
+ */
+/**
+ * 单次复制总量上限的**回落值**（与后端 `COPY_TOTAL_MAX_GB_DEFAULT` 一致）。
+ *
+ * 正常路径用后端随 `listSessions` 回传的生效值；用户可以用
+ * `WB_SWITCH_COPY_TOTAL_MAX_GB` 改后端上限，前端写死常量会让提示失真。
+ */
+const COPY_TOTAL_LIMIT_BYTES = 20 * 1024 * 1024 * 1024;
+
+/** 单行标「超大」的门槛：100 MB。超过它复制一份就是上百 MB 的永久占用。 */
+const OVERSIZE_BYTES = 100 * 1024 * 1024;
+
 /** 临时备份残留的可读描述：优先标题，其次会话 id，最后操作 id。 */
 function describeTemporaryFile(item: TemporaryFileInfo): string {
   const label = item.title || item.sessionId || item.operationId;
@@ -77,9 +97,42 @@ function dedupeTemporaryFiles(items: TemporaryFileInfo[]): TemporaryFileInfo[] {
   return [...seen.values()];
 }
 
+/**
+ * 复制列表的行尾信息：体积（超过 100 MB 标「超大」）+ 已在几个账号有副本。
+ *
+ * 只给已存在的量级与存量，不写建议：让用户自己看见「这个会话又大又有 13 份」。
+ */
+function CopyRowTrailing({ session }: { session: Session }) {
+  const bytes = session.bodyBytes ?? 0;
+  const linked = session.linkedMembers ?? 0;
+  if (bytes <= 0 && linked < 2) return null;
+  return (
+    <span className="flex shrink-0 items-center gap-1.5 text-[11px] tabular-nums">
+      {linked > 1 && (
+        <span className="rounded border border-amber-500/40 px-1 text-amber-700 dark:text-amber-400">
+          {linked} 份
+        </span>
+      )}
+      {bytes > 0 && (
+        <span
+          className={
+            bytes >= OVERSIZE_BYTES
+              ? "text-amber-700 dark:text-amber-400"
+              : "text-muted-foreground"
+          }
+        >
+          {formatBytes(bytes)}
+        </span>
+      )}
+    </span>
+  );
+}
+
 /** 切换账号弹窗：可勾选当前账号的会话复制到目标账号（路径 B）。 */
 export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Props) {
   const [sessions, setSessions] = useState<Session[]>([]);
+  /** 后端生效的单次复制总量上限；旧后端不返回时回落到本地常量。 */
+  const [copyTotalLimitBytes, setCopyTotalLimitBytes] = useState(COPY_TOTAL_LIMIT_BYTES);
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   /** 展开的节点：任务 / 空间 / 文件夹。默认全部收起。 */
@@ -130,16 +183,23 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setError("");
     setSessions([]);
     setCurrentUid(null);
+    setCopyTotalLimitBytes(COPY_TOTAL_LIMIT_BYTES);
     setSyncSelections([]);
     setSyncGroups([]);
     setLinksMeta(null);
     setTab("links");
+    // 复位为默认的「迁移」：上一次选过「复制副本」不能静默沿用到下一个账号。
+    setHandoff("move");
     setLoadingSessions(true);
     void api.listSessions(variant)
       .then((res) => {
         if (cancelled) return;
         setSessions(res.sessions);
         setCurrentUid(res.current);
+        // 以后端为准：它可能被 WB_SWITCH_COPY_TOTAL_MAX_GB 调整过。
+        if (res.copyTotalLimitBytes && res.copyTotalLimitBytes > 0) {
+          setCopyTotalLimitBytes(res.copyTotalLimitBytes);
+        }
       })
       .catch((e) => {
         if (!cancelled) setError(api.asError(e));
@@ -184,23 +244,36 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setBusy(true);
     setProgress("正在切换账号…");
     setError("");
-    const requestedCopy = selected.size > 0;
+    const requestedSelection = selected.size > 0;
     const requestedSync = syncSelections.length > 0;
     try {
       const res = await api.switchAccount({
         accountId: account.id,
-        copySessionIds: requestedCopy ? [...selected] : undefined,
+        // 默认走迁移；只有显式选择「复制副本」时才传 copySessionIds。
+        moveOwnerSessionIds:
+          requestedSelection && handoff === "move" ? [...selected] : undefined,
+        copySessionIds: requestedSelection && handoff === "copy" ? [...selected] : undefined,
         // 勾选绑定预览凭据；执行前后端会重新校验，版本变化则跳过该项。
         syncSelections: requestedSync ? syncSelections : undefined,
       });
       const nickname = displayName(account);
       const parts: string[] = [];
+      const moveReport = res.sessionMove;
+      const movedCount = moveReport?.moved?.length ?? 0;
+      const moveFailures = moveReport?.failed ?? [];
+      if (movedCount > 0) parts.push(`已迁移 ${movedCount} 个会话的归属（零拷贝，未产生副本）`);
+      if (moveReport?.error) parts.push(`会话迁移未执行：${moveReport.error}`);
+      // 迁移失败必须进摘要：实测这里曾被漏掉——迁移被云端映射拒掉后，toast 只说
+      // 「已切换成功」，用户以为会话跟过去了（「会话一直切换不到别的账号」的直接原因）。
+      if (moveFailures.length > 0) parts.push(`会话迁移失败 ${moveFailures.length} 个`);
       const copyReport = res.sessionCopy;
       const copiedCount = copyReport?.copied?.length ?? 0;
       const linkedCount = copyReport?.alreadyLinked?.length ?? 0;
+      const skippedCount = copyReport?.skippedDeleted?.length ?? 0;
       const copyErrors = copyReport?.errors ?? [];
       if (copiedCount > 0) parts.push(`已复制 ${copiedCount} 个会话`);
       if (linkedCount > 0) parts.push(`已关联 ${linkedCount} 个之前复制过的会话（新增内容可在「关联会话」同步）`);
+      if (skippedCount > 0) parts.push(`${skippedCount} 个会话在目标账号已删除，已按设置跳过复制`);
       if (copyErrors.length > 0) parts.push(`会话复制失败 ${copyErrors.length} 个`);
       const syncReport = res.sessionSync;
       const syncedItems = syncReport?.synced ?? [];
@@ -214,6 +287,17 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       toast.success(`已切换至「${nickname}」`, {
         description: parts.length ? parts.join("；") : `${variantAppName(accountVariant(account))} 已重启为目标账号。`,
       });
+      // 迁移失败同理：逐条带原因，并给出可行路径（迁移被拒 ≠ 会话跟过去了）。
+      if (moveFailures.length > 0) {
+        const sessionLabel = (id: string) =>
+          sessions.find((item) => item.id === id)?.title || id;
+        const reasons = moveFailures
+          .map((item) => `${sessionLabel(item.sessionId)}：${item.error}`)
+          .join("；");
+        toast.error("部分会话未迁移", {
+          description: `${reasons}。迁移被拒时换号后看不到这些会话；要带过去请改用「复制副本」，或用接续副本（handoff-copy）。`,
+        });
+      }
       // 复制失败或被后端跳过时必须显式提示，不能静默当成成功。
       if (copyReport?.error) {
         toast.error("会话复制未执行", { description: copyReport.error });
@@ -226,9 +310,18 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
             .map((item) => `${sessionLabel(item.id)}：${item.error}`)
             .join("；"),
         });
-      } else if (requestedCopy && !copyReport) {
+      } else if (requestedSelection && handoff === "copy" && !copyReport) {
         toast.warning("会话未复制", {
           description: "没有收到复制结果：当前版本可能不支持复制会话；账号已切换，但会话没有复制。",
+        });
+      }
+      // 迁移失败逐条提示：与复制失败同一口径（带会话标题，不只给原因）。
+      if (moveFailures.length > 0) {
+        const label = (id: string) => sessions.find((item) => item.id === id)?.title || id;
+        toast.error("部分会话未迁移", {
+          description: moveFailures
+            .map((item) => `${label(item.sessionId)}：${item.error}`)
+            .join("；"),
         });
       }
       // 同步结果：成功、跳过、失败与恢复信息都要能看到，不能只显示成功数。
@@ -358,28 +451,58 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   }, [error, open, variant]);
 
   const copyCount = selected.size;
+  /**
+   * 已勾选会话的正文合计体积：复制会在目标账号再存一份同样大小的完整正文。
+   * 后端未提供体积时按 0 计，只影响提示精度，不影响是否允许复制。
+   */
+  const selectedBytes = sessions.reduce(
+    (sum, item) => (selected.has(item.id) ? sum + (item.bodyBytes ?? 0) : sum),
+    0,
+  );
+  /**
+   * 已勾选会话里「已经在多个账号有副本」的个数。
+   *
+   * 这是磁盘膨胀的真正来源：本机实测出现过 28 个各含 13 个成员的组，都是同一段对话
+   * 被逐个账号复制出来的。复制前先让人看见「已有 N 份」，才会改用关联会话。
+   */
+  /**
+   * 勾选会话的处理方式：**默认迁移**（零拷贝，只改 owner），复制降为显式选项。
+   *
+   * 为什么默认不是复制：本机实测 50 GB 正文里 88.4% 是关联组成员，同一段对话被逐个
+   * 账号复制出来（28 个组各 13 份）。迁移一条 UPDATE 就够了，不产生任何副本。
+   * 但迁移会被「已登记云端映射」「已有关联组」两条守卫拒绝（实测本机 98.7% 有映射），
+   * 所以复制必须保留为可选路径，且失败原因要逐条显示。
+   */
+  const [handoff, setHandoff] = useState<"move" | "copy">("move");
+  const duplicatingCount = sessions.reduce(
+    (sum, item) =>
+      selected.has(item.id) && (item.linkedMembers ?? 0) > 1 ? sum + 1 : sum,
+    0,
+  );
+  /** 已勾选会话里最多的那份副本数，用于提示「最多 N 个账号」。 */
+  const maxLinkedMembers = sessions.reduce(
+    (max, item) =>
+      selected.has(item.id) ? Math.max(max, item.linkedMembers ?? 0) : max,
+    0,
+  );
   const syncCount = syncSelections.length;
   /** 覆盖项数量：底部摘要据此提示风险。 */
   const overwriteCount = syncSelections.filter((item) => item.mode === "overwrite").length;
   const linksAvailable = linksMeta?.available ?? true;
-  const summaryMain =
-    copyCount > 0 && syncCount > 0
-      ? `将复制 ${copyCount} 个、同步 ${syncCount} 个关联会话`
-      : copyCount > 0
-        ? `将复制 ${copyCount} 个会话`
-        : syncCount > 0
-          ? `将同步 ${syncCount} 个关联会话`
-          : "本次仅切换账号";
-  const summarySub =
-    overwriteCount > 0
-      ? `其中 ${overwriteCount} 个会替换目标账号的完整内容`
-      : copyCount === 0 && syncCount === 0
-        ? "未选择复制或同步会话"
-        : copyCount === 0
-          ? "未选择复制会话"
-          : syncCount === 0
-            ? "未选择同步会话"
-            : null;
+  // 所有「随处理方式变化」的文案都在纯函数里派生：这类分支曾出过两个真实缺陷
+  //（迁移模式显示复制上限/覆盖文案），现在有单测锁定，不再靠人肉检查。
+  const hints = deriveHandoffHints({
+    mode: handoff,
+    copyCount,
+    syncCount,
+    selectedBytes,
+    limitBytes: copyTotalLimitBytes,
+    overwriteCount,
+    duplicatingCount,
+    maxLinkedMembers,
+  });
+  const summaryMain = hints.summaryMain;
+  const summarySub = hints.summarySub;
   const needsPermission = error.includes("无权限");
   const sessionsEmpty = !loadingSessions && sessions.length === 0;
   const copyHint = loadingSessions
@@ -390,7 +513,9 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         ? currentUid
           ? "当前账号暂无会话，无法复制"
           : "未检测到当前登录账号，无法列出会话"
-        : "把当前账号勾选的会话复制给目标账号（复制后归属目标账号）；已经复制过的不会重复复制";
+        : handoff === "move"
+          ? "把勾选会话的归属改到目标账号（零拷贝，不产生副本）；已登记云端映射或已在关联组的会话会被拒绝，可改用「复制副本」"
+          : "把当前账号勾选的会话复制给目标账号（复制后归属目标账号）；已经复制过的不会重复复制";
 
   // 关联 tab 不可用（国际版能力判定不通过）时回落到复制会话，避免停在空 tab。
   useEffect(() => {
@@ -400,6 +525,30 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   // 「复制会话」tab 内容：勾选即意图，提交结果由底部摘要兜底确认。
   const copyTabContent = (
     <>
+      <div className="flex items-center gap-2 px-1">
+        <div className="flex overflow-hidden rounded-md border">
+          {(
+            [
+              ["move", "迁移（推荐）"],
+              ["copy", "复制副本"],
+            ] as const
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              onClick={() => setHandoff(value)}
+              className={cn(
+                "px-2.5 py-1 text-xs transition-colors",
+                handoff === value
+                  ? "bg-primary text-primary-foreground"
+                  : "bg-transparent text-muted-foreground",
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
       {loadingSessions ? (
         // 两行高度对齐真实提示文案（有会话时折成两行）。
         <div className="px-1">
@@ -416,6 +565,22 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         >
           {copyHint}
         </p>
+      )}
+      {hints.showVolumeHint && (hints.budgetWarning || hints.volumeNote) && (
+        <div
+          className={
+            hints.overBudget
+              ? "rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-800 dark:text-amber-300"
+              : "px-1 text-xs text-muted-foreground"
+          }
+        >
+          {hints.budgetWarning ?? hints.volumeNote}
+        </div>
+      )}
+      {hints.showDuplicateHint && hints.duplicateWarning && (
+        <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-800 dark:text-amber-300">
+          {hints.duplicateWarning}
+        </div>
       )}
       {loadingSessions ? (
         <div
@@ -437,6 +602,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
           onToggleSession={toggleSession}
           onToggleGroup={toggleFolder}
           onToggleExpanded={toggleExpanded}
+          renderTrailing={(item) => <CopyRowTrailing session={item} />}
           className={`max-h-[min(22rem,45vh)] overflow-y-auto pr-1 ${LIST_MIN_H}`}
         />
       )}
@@ -537,7 +703,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
                   {tabCount(linksMeta?.groupCount ?? 0)}
                 </TabsTrigger>
                 <TabsTrigger value="copy" className={TAB_TRIGGER_CLASS}>
-                  复制会话
+                  迁移/复制
                   {tabCount(copyCount)}
                 </TabsTrigger>
               </TabsList>

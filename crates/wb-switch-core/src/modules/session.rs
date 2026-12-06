@@ -33,8 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::modules::account;
 use crate::modules::config::now_ms;
@@ -44,10 +43,10 @@ use crate::modules::session_backup::{
     self, CLEANUP_STATE_SAFE_TERMINATED, OPERATION_LIFECYCLE_VERSION,
 };
 use crate::modules::session_link::{
-    self, full_digest_of, BaselineState, ContentSnapshot, ContentState, LinkGroup, LinkMember,
-    LinkStore, MemberState, NormalizedContent, OpPhase, Operation, OperationMember, PreviewBinding,
-    RecoveryIssue, RecoveryReport, StoreState, SyncDecision, SyncMode, SyncVerdict,
-    NORMALIZATION_VERSION, OPERATION_VERSION,
+    self, full_digest_of, BadRecord, BaselineState, ContentSnapshot, ContentState, LinkGroup,
+    LinkMember, LinkStore, MemberState, NormalizedContent, OpPhase, Operation, OperationMember,
+    PreviewBinding, RecoveryIssue, RecoveryReport, StoreState, SyncDecision, SyncMode, SyncVerdict,
+    TolerantContentState, NORMALIZATION_VERSION, OPERATION_VERSION,
 };
 use crate::modules::session_pinned;
 use crate::modules::variant::WbVariant;
@@ -64,6 +63,7 @@ mod identity;
 mod rows;
 mod search;
 mod store;
+mod target_resolution;
 
 pub use canonical::audit_canonical;
 pub use divergence::divergence_preview;
@@ -82,9 +82,43 @@ pub(crate) use identity::{
 };
 pub(crate) use rows::DbCopyOutcome;
 pub(crate) use rows::{
-    backup_workbuddy_db, insert_session_copy, session_row_owner, verify_session_row,
+    backup_workbuddy_db, insert_session_copy, session_row_deleted, session_row_owner,
+    verify_session_row,
 };
-pub(crate) use store::{column_exists, edge_sync_db_path, nonempty_text, open_db, table_exists};
+pub(crate) use store::{
+    column_exists, edge_sync_db_path, edge_sync_db_version, nonempty_text, open_db, table_exists,
+};
+use target_resolution::resolve_target;
+
+mod body_index;
+mod copy_entry;
+mod copy_path;
+mod link_pairs;
+pub mod move_owner;
+mod recovery_body;
+
+pub use body_index::find_project_jsonl;
+pub use copy_entry::{
+    copy_sessions_cross, copy_sessions_cross_with_bad_lines, copy_sessions_for_switch,
+    copy_sessions_for_switch_with_bad_lines,
+};
+pub use copy_path::{copy_max_bytes, copy_total_max_bytes};
+pub(crate) use copy_path::{
+    ensure_copy_size_within_limit, ensure_copy_total_within_limit, ensure_link_store_ready,
+    write_copy_body, write_copy_body_tolerant,
+};
+pub(crate) use recovery_body::{check_target_body, BodyCheck};
+// 解析函数同时供 env-check（环境变量体检）与单测使用。
+#[cfg(test)]
+pub(crate) use copy_path::copy_total_error;
+pub(crate) use copy_path::{
+    parse_copy_max_mb, parse_copy_total_max_gb, COPY_MAX_MB_ENV, COPY_TOTAL_MAX_GB_ENV,
+};
+pub(crate) use link_pairs::pinned_pairs_from_store;
+pub(crate) use move_owner::parse_move_backup_keep;
+#[cfg(test)]
+pub(crate) use move_owner::prune_move_backups;
+pub use move_owner::{move_session_owner_at, move_session_owners_batch, MoveOutcome};
 pub use store::{
     current_user_uid, current_user_uid_at, session_copy_supported_at, workbuddy_db_path,
 };
@@ -170,154 +204,34 @@ pub use list::{
 };
 pub use search::search_sessions;
 
-/// 在 `{档位数据根}/projects/{workspace}/{cid}.jsonl` 定位会话正文。
-struct ProjectJsonlIndex {
-    modified: Option<SystemTime>,
-    files: HashMap<String, PathBuf>,
-}
-
-static PROJECT_JSONL_INDEX: OnceLock<Mutex<HashMap<PathBuf, ProjectJsonlIndex>>> = OnceLock::new();
-
-fn project_jsonl_for(paths: &SessionPaths, cid: &str) -> Option<PathBuf> {
-    let projects = paths.projects_dir();
-    if !projects.is_dir() {
-        return None;
-    }
-    let direct = projects.join(format!("{cid}.jsonl"));
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let modified = std::fs::metadata(&projects)
-        .and_then(|meta| meta.modified())
-        .ok();
-    let cache = PROJECT_JSONL_INDEX.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(index) = guard.get(&projects) {
-        if index.modified == modified {
-            if let Some(found) = index.files.get(cid) {
-                if found.is_file() {
-                    return Some(found.clone());
-                }
-            }
-            // 目录时间戳精度可能不足以反映刚创建/删除的文件：miss 或文件已删时重建一次。
-        }
-    }
-    let mut files = HashMap::new();
-    if let Ok(entries) = std::fs::read_dir(&projects) {
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
-            if let Ok(children) = std::fs::read_dir(&dir) {
-                for child in children.flatten() {
-                    let path = child.path();
-                    if path.extension().is_some_and(|ext| ext == "jsonl") {
-                        if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
-                            files.insert(stem.to_string(), path);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let result = files.get(cid).cloned();
-    guard.insert(projects, ProjectJsonlIndex { modified, files });
-    // 避免长期运行/多工作区测试把索引无限累积；容量很小，清空后按需重建即可。
-    if guard.len() > 32 {
-        guard.clear();
-    }
-    result
-}
-
-pub(crate) fn find_project_jsonl(paths: &SessionPaths, cid: &str) -> Option<PathBuf> {
-    project_jsonl_for(paths, cid)
-}
-
 /// 云端映射登记结果：失败必须上报，不能静默降级成成功。
-/// 把勾选的会话复制到目标账号（路径 B）。返回复制报告。
-///
-/// 档位以**目标账号**自身为准：数据根、数据库、备份目录、认证文件都取该档位。
-/// 国际版能力不满足时直接返回明确错误，绝不写半成品（design D6）。
-/// App 正在运行时拒绝写入：独立复制 API 与桌面端共用同一条生命周期保护。
-pub fn copy_sessions_for_switch(
-    target_acc: &Value,
-    session_ids: &[String],
-) -> Result<Value, String> {
-    let variant = account::variant_of(target_acc);
-    let paths = SessionPaths::for_variant(variant);
-    copy_sessions_for_switch_at(
-        &paths,
-        variant,
-        target_acc,
-        session_ids,
-        process::is_workbuddy_running,
-    )
-}
-
-/// 把勾选的会话从**显式源账号**复制到**显式目标账号**（跨档复制入口，design §2.1）。
-///
-/// 与 [`copy_sessions_for_switch`] 的差异只在来源判定：源 uid 取自 `source_acc`，
-/// 不再从目标档登录态读取；源档与目标档可为不同档位。写入侧仍以目标账号为准
-/// （数据根、数据库、映射库、备份目录），源档只读。
-pub fn copy_sessions_cross(
-    source_acc: &Value,
-    target_acc: &Value,
-    session_ids: &[String],
-) -> Result<Value, String> {
-    let source_variant = account::variant_of(source_acc);
-    let target_variant = account::variant_of(target_acc);
-    let source_paths = SessionPaths::for_variant(source_variant);
-    let target_paths = SessionPaths::for_variant(target_variant);
-    let source_uid = account_uid(source_acc);
-    if source_uid.is_empty() {
-        return Err("源账号缺少 uid，无法复制会话".to_string());
-    }
-    let target_uid = account_uid(target_acc);
-    if target_uid.is_empty() {
-        return Err("目标账号缺少 uid，无法复制会话".to_string());
-    }
-    let source = CopySide {
-        paths: &source_paths,
-        variant: source_variant,
-        uid: source_uid,
-        account_id: nonempty_text(
-            source_acc
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(String::from),
-        ),
-    };
-    let target = CopySide {
-        paths: &target_paths,
-        variant: target_variant,
-        uid: target_uid,
-        account_id: nonempty_text(
-            target_acc
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(String::from),
-        ),
-    };
-    copy_sessions_cross_at(
-        source,
-        target,
-        session_ids,
-        process::is_workbuddy_running,
-        SessionPaths::for_variant,
-    )
-}
-
 /// 可注入路径与「App 是否运行」探针的跨档复制入口（单测注入临时双档目录与假探针，
 /// 不触碰真实路径、不探测真实进程）。
+#[cfg(test)]
 fn copy_sessions_cross_at(
     source: CopySide<'_>,
     target: CopySide<'_>,
     session_ids: &[String],
     is_app_running: impl Fn(WbVariant) -> bool,
     resolve_source_paths: impl Fn(WbVariant) -> SessionPaths,
+) -> Result<Value, String> {
+    copy_sessions_cross_at_with_options(
+        source,
+        target,
+        session_ids,
+        is_app_running,
+        resolve_source_paths,
+        false,
+    )
+}
+
+fn copy_sessions_cross_at_with_options(
+    source: CopySide<'_>,
+    target: CopySide<'_>,
+    session_ids: &[String],
+    is_app_running: impl Fn(WbVariant) -> bool,
+    resolve_source_paths: impl Fn(WbVariant) -> SessionPaths,
+    allow_bad_lines: bool,
 ) -> Result<Value, String> {
     // 快拒只针对**目标档**（写侧）：源档只读，运行中的源客户端不影响读取安全；
     // 目标账号不是当前登录账号时免关直接写（实测，见门禁函数注释）。
@@ -336,6 +250,7 @@ fn copy_sessions_cross_at(
         session_ids,
         is_app_running,
         resolve_source_paths,
+        allow_bad_lines,
     )
 }
 
@@ -344,12 +259,31 @@ fn copy_sessions_cross_at(
 ///
 /// App 运行检查做两次：拿档位操作锁之前先快速拒绝；拿锁之后再复查——锁前到拿锁之间
 /// App 可能被启动，只有锁后复查才能保证会话写入发生在 App 停止写入之后（design §4.1）。
+#[cfg(test)]
 fn copy_sessions_for_switch_at(
     paths: &SessionPaths,
     variant: WbVariant,
     target_acc: &Value,
     session_ids: &[String],
     is_app_running: impl Fn(WbVariant) -> bool,
+) -> Result<Value, String> {
+    copy_sessions_for_switch_at_with_options(
+        paths,
+        variant,
+        target_acc,
+        session_ids,
+        is_app_running,
+        false,
+    )
+}
+
+fn copy_sessions_for_switch_at_with_options(
+    paths: &SessionPaths,
+    variant: WbVariant,
+    target_acc: &Value,
+    session_ids: &[String],
+    is_app_running: impl Fn(WbVariant) -> bool,
+    allow_bad_lines: bool,
 ) -> Result<Value, String> {
     // 探测只对国际版生效（design D6 针对的是国际版数据根不同构）。国内版数据根与
     // 改造前同构，保留改造前的路径与返回结构，不让国内版看到「暂不支持」类新文案。
@@ -391,6 +325,7 @@ fn copy_sessions_for_switch_at(
         session_ids,
         is_app_running,
         SessionPaths::for_variant,
+        allow_bad_lines,
     )
 }
 
@@ -403,40 +338,6 @@ fn ensure_session_copy_supported(paths: &SessionPaths, variant: WbVariant) -> Re
         ));
     }
     Ok(())
-}
-
-/// 从关联组提取 (源 uid → 目标 uid) 的 session_id 映射；跨档按成员 variant 不参与。
-fn pinned_pairs_from_store(
-    store: &LinkStore,
-    source_uid: &str,
-    target_uid: &str,
-) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    for group in &store.groups {
-        let sources: Vec<&str> = group
-            .members
-            .iter()
-            .filter(|m| m.uid == source_uid && m.state == MemberState::Active)
-            .map(|m| m.session_id.as_str())
-            .collect();
-        let targets: Vec<&str> = group
-            .members
-            .iter()
-            .filter(|m| m.uid == target_uid && m.state == MemberState::Active)
-            .map(|m| m.session_id.as_str())
-            .collect();
-        for source in &sources {
-            for target in &targets {
-                if source != target {
-                    let pair = (source.to_string(), target.to_string());
-                    if !pairs.contains(&pair) {
-                        pairs.push(pair);
-                    }
-                }
-            }
-        }
-    }
-    pairs
 }
 
 /// 复制的一方：档位数据根、档位名与账号身份（源侧只读、目标侧写入）。
@@ -459,6 +360,7 @@ fn run_copy(
     session_ids: &[String],
     is_app_running: impl Fn(WbVariant) -> bool,
     resolve_source_paths: impl Fn(WbVariant) -> SessionPaths,
+    allow_bad_lines: bool,
 ) -> Result<Value, String> {
     // 档位操作锁覆盖「恢复 → 查询关联 → 写副本 → 提交关联」全过程，
     // 并发请求与中断重试因此不会各自写出第二个副本。
@@ -487,6 +389,14 @@ fn run_copy(
         target.variant,
         resolve_source_paths,
     );
+    // 总量闸放在恢复之后：恢复可能已经补齐了部分副本，先恢复才不会重复计数。
+    ensure_copy_total_within_limit(
+        source.paths,
+        source.variant,
+        &source.uid,
+        &target.uid,
+        session_ids,
+    )?;
     let pending = session_link::pending_operations(target.paths, target.variant);
 
     let context = CopyContext {
@@ -499,10 +409,13 @@ fn run_copy(
         target_uid: &target.uid,
         target_account_id: target.account_id.clone(),
         pending: &pending,
+        sync_delete: crate::modules::config::sync_delete_enabled(),
+        allow_bad_lines,
     };
 
     let mut copied: Vec<Value> = Vec::new();
     let mut already_linked: Vec<Value> = Vec::new();
+    let mut skipped_deleted: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
     // 解析失败的操作日志无法对应到具体会话：继续复制会绕过 pending 去重，
     // 可能对同一请求再写出第二个副本。
@@ -523,6 +436,7 @@ fn run_copy(
                     backup,
                     cleanup_state,
                     cleanup_error,
+                    bad_lines,
                 }) => {
                     let mut item = json!({
                         "id": cid,
@@ -534,6 +448,9 @@ fn run_copy(
                     if let Some(error) = cleanup_error {
                         item["cleanupError"] = json!(error);
                     }
+                    if !bad_lines.is_empty() {
+                        item["badLines"] = json!(bad_lines);
+                    }
                     copied.push(item);
                 }
                 Ok(CopyOutcome::AlreadyLinked {
@@ -543,6 +460,15 @@ fn run_copy(
                     "id": cid,
                     "sessionId": session_id,
                     "groupId": group_id,
+                })),
+                Ok(CopyOutcome::SkippedDeleted {
+                    session_id,
+                    group_id,
+                }) => skipped_deleted.push(json!({
+                    "id": cid,
+                    "sessionId": session_id,
+                    "groupId": group_id,
+                    "reason": "目标账号已删除该会话，按「同步删除状态」设置跳过复制",
                 })),
                 Err(error) => errors.push(json!({"id": cid, "error": error})),
             }
@@ -557,6 +483,7 @@ fn run_copy(
         "targetUid": &target.uid,
         "copied": copied,
         "alreadyLinked": already_linked,
+        "skippedDeleted": skipped_deleted,
     });
     // 跨档复制在报告里带两侧档位；同档报告保持原字段（逐字不变）。
     if source.variant != target.variant {
@@ -622,6 +549,10 @@ pub(crate) struct CopyContext<'a> {
     target_uid: &'a str,
     target_account_id: Option<String>,
     pending: &'a [Operation],
+    /// 目标账号已删除的副本是否跳过复制；一次复制操作只读一次设置。
+    sync_delete: bool,
+    /// 用户已明确确认：允许跳过坏行继续复制；坏行原样保留并逐行上报。
+    allow_bad_lines: bool,
 }
 
 /// 单个会话的一次复制结果。
@@ -633,92 +564,18 @@ enum CopyOutcome {
         backup: Option<String>,
         cleanup_state: String,
         cleanup_error: Option<String>,
+        /// 容错复制时跳过的坏行；正常复制为空。
+        bad_lines: Vec<BadRecord>,
     },
     AlreadyLinked {
         session_id: String,
         group_id: String,
     },
-}
-
-/// 目标解析：组内目标账号是否已有可复用的有效副本。
-struct TargetResolution {
-    group_id: Option<String>,
-    existing_link: Option<String>,
-    /// 目标账号在同组内被软隐藏的关联副本；复制时必须先恢复，不能新建。
-    hidden_aliases: Vec<String>,
-}
-
-/// 目标账号在关联组内的 active 成员是否真实有效：正文可验证 + 会话行归属正确。
-fn member_is_valid(paths: &SessionPaths, member: &LinkMember) -> bool {
-    let Some(body) = find_project_jsonl(paths, &member.session_id) else {
-        return false;
-    };
-    match session_link::read_content_snapshot(&body, &member.session_id) {
-        ContentState::Ready(_) => {}
-        ContentState::Missing | ContentState::Unavailable(_) => return false,
-    }
-    session_row_owner(paths, &member.session_id).is_some_and(|owner| owner == member.uid)
-}
-
-/// 解析（variant, 来源会话）所属组，以及目标账号是否已有有效副本。
-fn resolve_target(context: &CopyContext, cid: &str) -> Result<TargetResolution, String> {
-    let store = match session_link::load_store(context.paths) {
-        StoreState::Missing => {
-            return Ok(TargetResolution {
-                group_id: None,
-                existing_link: None,
-                hidden_aliases: Vec::new(),
-            })
-        }
-        StoreState::Ready(store) => store,
-        StoreState::Unavailable(reason) => {
-            return Err(format!("{reason}；已阻止复制"));
-        }
-    };
-    // 身份查找按**源档**（跨档组的源成员记源档位，组级 variant 不参与判定）。
-    let Some(group) = session_link::find_group_for_identity(
-        &store,
-        context.source_variant,
-        context.source_uid,
-        cid,
-    ) else {
-        return Ok(TargetResolution {
-            group_id: None,
-            existing_link: None,
-            hidden_aliases: Vec::new(),
-        });
-    };
-    let group_id = Some(group.id.clone());
-    let hidden_aliases: Vec<String> = group
-        .members
-        .iter()
-        .filter(|member| {
-            member.state == session_link::MemberState::Stale
-                && member.uid == context.target_uid
-                && member.variant.unwrap_or(group.variant) == context.variant
-        })
-        .map(|member| member.session_id.clone())
-        .collect();
-    let Some(member) = session_link::active_member_for(group, context.target_uid) else {
-        return Ok(TargetResolution {
-            group_id,
-            existing_link: None,
-            hidden_aliases,
-        });
-    };
-    if member_is_valid(context.paths, member) {
-        return Ok(TargetResolution {
-            group_id,
-            existing_link: Some(member.session_id.clone()),
-            hidden_aliases: Vec::new(),
-        });
-    }
-    // 失效成员保留记录、不自动复活；存在隐藏别名时由调用方阻止新建。
-    Ok(TargetResolution {
-        group_id,
-        existing_link: None,
-        hidden_aliases,
-    })
+    /// 目标账号已删除同一逻辑会话，且用户开启了同步删除：不复制、不复活。
+    SkippedDeleted {
+        session_id: String,
+        group_id: String,
+    },
 }
 
 /// 目标账号存在隐藏/stale 副本时，仅当内容与源完全一致时恢复并复用。
@@ -739,8 +596,11 @@ fn restore_hidden_target_alias(
         let Some(path) = find_project_jsonl(context.paths, candidate) else {
             continue;
         };
-        let ContentState::Ready(target) = session_link::read_content_snapshot(&path, candidate)
-        else {
+        let ContentState::Ready(target) = session_link::read_content_snapshot_with_version(
+            &path,
+            candidate,
+            session_link::DIGEST_VERSION_V2,
+        ) else {
             continue;
         };
         if target.normalized.total_digest == source.normalized.total_digest
@@ -861,54 +721,92 @@ fn target_body_path(
     }
 }
 
-/// 写入副本正文并做写后校验（复用同一次源快照，避免 TOCTOU）。
-fn write_copy_body(
-    snapshot: &ContentSnapshot,
-    source_path: &Path,
-    source_paths: &SessionPaths,
-    target_paths: &SessionPaths,
-    cid: &str,
-    new_cid: &str,
-) -> Result<PathBuf, String> {
-    let dest = target_body_path(source_path, source_paths, target_paths, new_cid);
-    if dest.exists() {
-        return Err("目标内容已存在同名文件，已停止复制".to_string());
-    }
-    // 跨档时目标档可能没有该工作区目录（源目录名跨档一致，见 `target_body_path`）。
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("目标工作区目录创建失败：{error}"))?;
-    }
-    let text = snapshot.text.replace(cid, new_cid);
-    // 正文属于业务完成门禁：会话专用持久化写（sync_all + 父目录持久化）。
-    session_backup::durable_write_str(&dest, &text)
-        .map_err(|error| format!("复制后的内容保存失败：{error}"))?;
-    match session_link::read_content_snapshot(&dest, new_cid) {
-        ContentState::Ready(read_back)
-            if read_back.normalized.total_digest == snapshot.normalized.total_digest =>
-        {
-            Ok(dest)
-        }
-        ContentState::Ready(_) => Err("复制后的内容保存后校验不一致，未按成功处理".to_string()),
-        ContentState::Missing => Err("复制后的内容保存后不存在，未按成功处理".to_string()),
-        ContentState::Unavailable(reason) => Err(format!("复制后的内容保存后无法确认：{reason}")),
-    }
+/// 正文改写的统计（用于"有没有真的改写成功"的门禁判断）。
+#[derive(Debug, Default)]
+struct BodyRewriteStats {
+    /// 参与处理的非空行数。
+    total: usize,
+    /// sessionId 字段被改写的行数。
+    rewritten: usize,
+    /// 被剥离的非对话记录行数（快照/队列，v2 口径下不参与内容判定）。
+    skipped: usize,
 }
 
-/// 首次使用时先落地空的关联存储。
+/// 把源正文按行流式复制到 `dest`，只改写每条记录的 `sessionId` 字段。
 ///
-/// 保证「操作日志出现」一定晚于「主文件存在」，否则刚预分配的操作日志会被
-/// `load_store` 的残留痕迹规则误判成「主文件缺失但残留未完成操作」而自锁。
-/// 存储损坏/未知版本/权限失败时同样在这里拒绝，绝不降级成空表。
-fn ensure_link_store_ready(paths: &SessionPaths) -> Result<(), String> {
-    match session_link::load_store(paths) {
-        StoreState::Missing => {
-            session_link::with_link_store_write(paths, |_| Ok(()))?;
-            Ok(())
+/// 与旧 `String::replace` 的关键差别：
+/// - 只改 JSON 字段，**不碰消息正文**（正文里出现的同一串字符原样保留）；
+/// - 逐行读写，内存占用与单行等长，不受文件大小影响；
+/// - 无法解析的行原样保留（不静默丢弃、不猜改写）；
+/// - 走 [`session_backup::durable_write_with`]：临时文件 + `sync_all` + 原子替换。
+fn rewrite_body_session_id(
+    src: &Path,
+    dest: &Path,
+    cid: &str,
+    new_cid: &str,
+) -> std::io::Result<BodyRewriteStats> {
+    use std::io::{BufRead, BufReader, BufWriter, Write};
+
+    let input = std::fs::File::open(src)?;
+    let mut reader = BufReader::with_capacity(1 << 20, input);
+    let mut stats = BodyRewriteStats::default();
+
+    session_backup::durable_write_with(dest, |file| {
+        let mut writer = BufWriter::with_capacity(1 << 20, file);
+        let mut buffer = String::new();
+        loop {
+            buffer.clear();
+            if reader.read_line(&mut buffer)? == 0 {
+                break;
+            }
+            let line = buffer.trim_end_matches(['\n', '\r']);
+            if line.trim().is_empty() {
+                // 空行原样保留：旧行为是整份文本照抄，不在这里做"清洗"。
+                writer.write_all(b"\n")?;
+                continue;
+            }
+            stats.total += 1;
+            // 副本剥离非对话记录：目标副本的 project_id 已归一为空，快照链本就不可用，
+            // 而它在源文件里可能占到大半体积。v2 摘要口径忽略这些记录，剥离不影响判定。
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+                let kind = value
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if session_link::NOISE_RECORD_TYPES.contains(&kind) {
+                    stats.skipped += 1;
+                    continue;
+                }
+            }
+            // 只改每条记录的 sessionId **字段**，消息正文原样保留。
+            // （v2 摘要按字段归一，所以改写后副本与源仍判为同一内容。）
+            match rewrite_session_id_field(line, cid, new_cid) {
+                Some(rewritten) => {
+                    stats.rewritten += 1;
+                    writer.write_all(rewritten.as_bytes())?;
+                }
+                None => writer.write_all(line.as_bytes())?,
+            }
+            writer.write_all(b"\n")?;
         }
-        StoreState::Ready(_) => Ok(()),
-        StoreState::Unavailable(reason) => Err(format!("{reason}；已阻止复制")),
+        writer.flush()
+    })?;
+
+    Ok(stats)
+}
+
+/// 只改写单行里的 sessionId 字段；返回 None 表示这行不用改（或不是本会话记录）。
+fn rewrite_session_id_field(line: &str, cid: &str, new_cid: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let object = value.as_object_mut()?;
+    if object.get("sessionId").and_then(serde_json::Value::as_str) != Some(cid) {
+        return None;
     }
+    object.insert(
+        "sessionId".to_string(),
+        serde_json::Value::String(new_cid.to_string()),
+    );
+    serde_json::to_string(&value).ok()
 }
 
 /// 复制单个会话：预分配 UUID → 持久化操作 → 正文 → 数据库 → 映射 → 关联/基线。
@@ -935,11 +833,42 @@ fn copy_one_session(context: &CopyContext, cid: &str) -> Result<CopyOutcome, Str
     let Some(source_path) = find_project_jsonl(context.source_paths, cid) else {
         return Err("会话内容不存在，未复制".to_string());
     };
-    let snapshot = match session_link::read_content_snapshot(&source_path, cid) {
-        ContentState::Ready(snapshot) => snapshot,
-        ContentState::Missing => return Err("会话内容不存在，未复制".to_string()),
-        ContentState::Unavailable(reason) => {
-            return Err(format!("会话内容无法验证（{reason}），未复制"));
+    // 超大会话拒绝复制并指路迁移：整份读入内存的风险不值得。
+    ensure_copy_size_within_limit(&source_path)?;
+    let (snapshot, bad_lines) = if context.allow_bad_lines {
+        match session_link::read_content_snapshot_v2_tolerant(&source_path, cid) {
+            TolerantContentState::Ready(tolerant) => (tolerant.snapshot, tolerant.bad_lines),
+            TolerantContentState::Missing => {
+                return Err("会话内容不存在，未复制".to_string());
+            }
+            TolerantContentState::Unavailable(reason) => {
+                return Err(format!("会话内容无法验证（{reason}），未复制"));
+            }
+        }
+    } else {
+        match session_link::read_content_snapshot_with_version(
+            &source_path,
+            cid,
+            session_link::DIGEST_VERSION_V2,
+        ) {
+            ContentState::Ready(snapshot) => (snapshot, Vec::new()),
+            ContentState::Missing => return Err("会话内容不存在，未复制".to_string()),
+            ContentState::Unavailable(reason) => {
+                let hint = match session_link::read_content_snapshot_v2_tolerant(&source_path, cid)
+                {
+                    TolerantContentState::Ready(tolerant) if !tolerant.bad_lines.is_empty() => {
+                        let first = &tolerant.bad_lines[0];
+                        format!(
+                            "；正文含 {} 条坏行（首条第 {} 行 / 字节 {}），确认后可跳过坏行继续复制",
+                            tolerant.bad_lines.len(),
+                            first.line,
+                            first.byte_offset
+                        )
+                    }
+                    _ => String::new(),
+                };
+                return Err(format!("会话内容无法验证（{reason}）{hint}，未复制"));
+            }
         }
     };
     let source_owner = session_row_owner(context.source_paths, cid);
@@ -956,7 +885,23 @@ fn copy_one_session(context: &CopyContext, cid: &str) -> Result<CopyOutcome, Str
             group_id: resolution.group_id.unwrap_or_default(),
         });
     }
+    // B-16：目标账号已明确删除过这个副本。默认关闭时保持旧行为（恢复隐藏副本）；
+    // 开启后尊重删除意图，跳过复制，不再把已删内容复活。
+    if context.sync_delete {
+        if let Some(session_id) = resolution.deleted_aliases.first() {
+            return Ok(CopyOutcome::SkippedDeleted {
+                session_id: session_id.clone(),
+                group_id: resolution.group_id.clone().unwrap_or_default(),
+            });
+        }
+    }
     if !resolution.hidden_aliases.is_empty() {
+        if !bad_lines.is_empty() {
+            return Err(format!(
+                "源正文含 {} 条坏行，目标账号另有隐藏副本；请先修复正文或处理隐藏副本后再复制",
+                bad_lines.len()
+            ));
+        }
         let group_id = resolution.group_id.clone().unwrap_or_default();
         if let Some(session_id) = restore_hidden_target_alias(
             context,
@@ -976,45 +921,47 @@ fn copy_one_session(context: &CopyContext, cid: &str) -> Result<CopyOutcome, Str
     // 上游的「已关联则跳过」只覆盖有关联组记录的复制；目标账号若已存在「同 cwd + 同标题 +
     // 正文一致」的会话（旧版本遗留副本、关联表缺失等），这里同样跳过新增，返回 AlreadyLinked，
     // 由调用方计入 alreadyLinked（既不报错，也不产生第二个副本）。
-    if let Some(existing_id) = equivalent_target_session_id(context, cid, &snapshot)? {
-        // 目标已有等价副本但尚未入组：直接复用该副本建立关联与基线，不重复写正文/数据库。
-        let group_id = resolution
-            .group_id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let now = now_ms();
-        let operation = Operation {
-            version: OPERATION_VERSION,
-            operation_id: uuid::Uuid::new_v4().to_string(),
-            kind: "copy".to_string(),
-            variant: context.variant,
-            source_variant: Some(context.source_variant),
-            group_id: group_id.clone(),
-            source: OperationMember {
-                account_id: context.source_account_id.clone(),
-                uid: context.source_uid.to_string(),
-                session_id: cid.to_string(),
-            },
-            target: OperationMember {
-                account_id: context.target_account_id.clone(),
-                uid: context.target_uid.to_string(),
-                session_id: existing_id.clone(),
-            },
-            expected_content_digest: snapshot.normalized.total_digest.clone(),
-            expected_record_count: snapshot.normalized.record_count,
-            phase: OpPhase::LinksCommitted,
-            backup: None,
-            lifecycle_version: None,
-            cleanup_state: None,
-            last_error: None,
-            created_at: now,
-            updated_at: now,
-        };
-        let group_id = commit_links(paths, context.variant, &operation, &snapshot.normalized)?;
-        return Ok(CopyOutcome::AlreadyLinked {
-            session_id: existing_id,
-            group_id,
-        });
+    if bad_lines.is_empty() {
+        if let Some(existing_id) = equivalent_target_session_id(context, cid, &snapshot)? {
+            // 目标已有等价副本但尚未入组：直接复用该副本建立关联与基线，不重复写正文/数据库。
+            let group_id = resolution
+                .group_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let now = now_ms();
+            let operation = Operation {
+                version: OPERATION_VERSION,
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                kind: "copy".to_string(),
+                variant: context.variant,
+                source_variant: Some(context.source_variant),
+                group_id: group_id.clone(),
+                source: OperationMember {
+                    account_id: context.source_account_id.clone(),
+                    uid: context.source_uid.to_string(),
+                    session_id: cid.to_string(),
+                },
+                target: OperationMember {
+                    account_id: context.target_account_id.clone(),
+                    uid: context.target_uid.to_string(),
+                    session_id: existing_id.clone(),
+                },
+                expected_content_digest: snapshot.normalized.total_digest.clone(),
+                expected_record_count: snapshot.normalized.record_count,
+                phase: OpPhase::LinksCommitted,
+                backup: None,
+                lifecycle_version: None,
+                cleanup_state: None,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let group_id = commit_links(paths, context.variant, &operation, &snapshot.normalized)?;
+            return Ok(CopyOutcome::AlreadyLinked {
+                session_id: existing_id,
+                group_id,
+            });
+        }
     }
 
     // 预分配身份：维护记录（allocating）先于任何备份与业务写入（design §3）。
@@ -1083,6 +1030,7 @@ fn copy_one_session(context: &CopyContext, cid: &str) -> Result<CopyOutcome, Str
         &mut operation,
         &snapshot,
         Some(&source_path),
+        (!bad_lines.is_empty()).then_some(bad_lines.as_slice()),
     ) {
         fail_operation(paths, &mut operation, &error);
         return Err(error);
@@ -1101,6 +1049,7 @@ fn copy_one_session(context: &CopyContext, cid: &str) -> Result<CopyOutcome, Str
         backup,
         cleanup_state: cleanup_state.to_string(),
         cleanup_error,
+        bad_lines,
     })
 }
 
@@ -1348,9 +1297,21 @@ pub fn parse_sync_selections(value: Option<&Value>) -> Result<Vec<SyncSelection>
 }
 
 /// 成员当前正文状态；`projects/` 下找不到正文一律按 Missing（不当作空正文）。
+/// 默认 v1 的便捷入口，仅测试使用（生产路径都按基线版本读取）。
+#[cfg(test)]
 pub(crate) fn member_content_state(paths: &SessionPaths, session_id: &str) -> ContentState {
+    // 默认 v1：与存量基线口径一致，不改变既有判定结果。
+    member_content_state_with_version(paths, session_id, session_link::DIGEST_VERSION_V1)
+}
+
+/// 按指定归一版本读取成员正文（版本应取自配对的基线记录）。
+pub(crate) fn member_content_state_with_version(
+    paths: &SessionPaths,
+    session_id: &str,
+    version: u32,
+) -> ContentState {
     match find_project_jsonl(paths, session_id) {
-        Some(path) => session_link::read_content_snapshot(&path, session_id),
+        Some(path) => session_link::read_content_snapshot_with_version(&path, session_id, version),
         None => ContentState::Missing,
     }
 }
@@ -2133,8 +2094,16 @@ fn preview_group_item(
         &source_member.member_id,
         &target_member.member_id,
     );
-    let source_content = member_content_state(&source_paths, &source_member.session_id);
-    let target_content = member_content_state(&target_paths, &target_member.session_id);
+    let source_content = member_content_state_with_version(
+        &source_paths,
+        &source_member.session_id,
+        baseline.normalization_version(),
+    );
+    let target_content = member_content_state_with_version(
+        &target_paths,
+        &target_member.session_id,
+        baseline.normalization_version(),
+    );
     // 目标会话行必须有效：写入与展示都以它为准。来源只读，其会话行即使被折叠/软删，
     // 只要正文仍可完整校验就不影响同步（正文摘要才是内容权威）。
     let target_row_ok = member_row_owned_by(&target_paths, target_member);
@@ -2325,14 +2294,18 @@ fn plan_sync_selection(
         return skip("目标会话记录已被删除或归属异常，检查结果已失效".to_string());
     }
     // 重新加载正文、基线与判定，再与凭据逐项核对；任一变化都跳过（含显式覆盖）。
-    let source_content = member_content_state(source_paths, &source_member.session_id);
-    let target_content = member_content_state(paths, &target_member.session_id);
+    // 先拿基线再读正文：正文的归一版本必须跟基线记录一致。
     let baseline = session_link::load_pair_baseline(
         paths,
         group,
         &source_member.member_id,
         &target_member.member_id,
     );
+    let version = baseline.normalization_version();
+    let source_content =
+        member_content_state_with_version(source_paths, &source_member.session_id, version);
+    let target_content =
+        member_content_state_with_version(paths, &target_member.session_id, version);
     let decision = session_link::decide_sync(&source_content, &target_content, &baseline);
     let live = live_preview_binding(
         group,
@@ -3515,12 +3488,14 @@ fn commit_sync_baseline(
             target.last_synced_at = Some(manifest.last_synced_at);
         }
         session_link::save_baseline(paths, new_baseline_ref, normalized)?;
+        // 同步写路径当前仍按 v1 生成 incoming；基线版本必须与这份摘要口径一致，
+        // 否则下一轮会按 v2 读取、与 v1 基线永远不相等。v2 同步迁移另立任务。
         session_link::set_pair_base(
             group,
             source_member_id,
             target_member_id,
             new_baseline_ref,
-            NORMALIZATION_VERSION,
+            session_link::DIGEST_VERSION_V1,
         );
         Ok(())
     })
@@ -4004,43 +3979,6 @@ enum RecoverOutcome {
     },
 }
 
-/// 目标正文现状判定（恢复的第一步）。
-enum BodyCheck {
-    /// 正文与操作记录一致。
-    Verified(NormalizedContent),
-    /// 尚未写入（操作停在 Prepared 阶段）。
-    Absent,
-    /// 中间产物被改动/丢失：停止恢复。
-    NeedsRecovery(String),
-}
-
-fn check_target_body(paths: &SessionPaths, operation: &Operation) -> BodyCheck {
-    match find_project_jsonl(paths, &operation.target.session_id)
-        .as_deref()
-        .map(|path| session_link::read_content_snapshot(path, &operation.target.session_id))
-    {
-        Some(ContentState::Ready(content)) => {
-            if content.normalized.total_digest == operation.expected_content_digest {
-                BodyCheck::Verified(content.normalized)
-            } else {
-                BodyCheck::NeedsRecovery(
-                    "目标内容与操作记录不一致（可能被其它程序改动），已停止恢复".to_string(),
-                )
-            }
-        }
-        Some(ContentState::Unavailable(reason)) => {
-            BodyCheck::NeedsRecovery(format!("目标内容不可验证（{reason}），已停止恢复"))
-        }
-        Some(ContentState::Missing) | None => {
-            if operation.phase >= OpPhase::BodyWritten {
-                BodyCheck::NeedsRecovery("目标内容丢失，已停止恢复".to_string())
-            } else {
-                BodyCheck::Absent
-            }
-        }
-    }
-}
-
 /// 恢复单个操作：按「持久化阶段 + 实际状态」逐阶段判断，已经越过的阶段不重放
 /// （不重复登记映射、不重写关联存储与基线）；校验不因跳过重放而放松。
 fn recover_operation(
@@ -4228,29 +4166,52 @@ fn recover_copy_operation(
                 abandon_operation(paths, &mut operation);
                 return RecoverOutcome::Abandoned(operation_id);
             };
-            let source = match session_link::read_content_snapshot(
+            let (source, bad_lines) = match session_link::read_content_snapshot_with_version(
                 &source_path,
                 &operation.source.session_id,
+                session_link::DIGEST_VERSION_V2,
             ) {
-                ContentState::Ready(snapshot) => snapshot,
-                _ => {
-                    abandon_operation(paths, &mut operation);
-                    return RecoverOutcome::Abandoned(operation_id);
-                }
+                ContentState::Ready(snapshot) => (snapshot, Vec::new()),
+                _ => match session_link::read_content_snapshot_v2_tolerant(
+                    &source_path,
+                    &operation.source.session_id,
+                ) {
+                    TolerantContentState::Ready(tolerant) => {
+                        (tolerant.snapshot, tolerant.bad_lines)
+                    }
+                    _ => {
+                        abandon_operation(paths, &mut operation);
+                        return RecoverOutcome::Abandoned(operation_id);
+                    }
+                },
             };
             // 源内容在本机发生了变化：按当前内容继续（副本是快照复制，不是同步）。
             if source.normalized.total_digest != operation.expected_content_digest {
                 operation.expected_content_digest = source.normalized.total_digest.clone();
                 operation.expected_record_count = source.normalized.record_count;
             }
-            if let Err(error) = write_copy_body(
-                &source,
-                &source_path,
-                read_paths,
-                paths,
-                &operation.source.session_id,
-                &operation.target.session_id,
-            ) {
+            let write_result: Result<std::path::PathBuf, String> = if bad_lines.is_empty() {
+                write_copy_body(
+                    &source,
+                    &source_path,
+                    read_paths,
+                    paths,
+                    &operation.source.session_id,
+                    &operation.target.session_id,
+                )
+            } else {
+                write_copy_body_tolerant(
+                    &source,
+                    &source_path,
+                    read_paths,
+                    paths,
+                    &operation.source.session_id,
+                    &operation.target.session_id,
+                    &bad_lines,
+                )
+                .map(|(path, _)| path)
+            };
+            if let Err(error) = write_result {
                 fail_operation(paths, &mut operation, &error);
                 return needs(error, true);
             }

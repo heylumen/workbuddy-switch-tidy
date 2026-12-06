@@ -33,6 +33,15 @@ def tauri_version() -> str:
     return str(json.loads(read("src-tauri/tauri.conf.json"))["version"])
 
 
+def npm_version(path: str) -> str:
+    """npm 包版本：根包与平台分包都要跟主版本同步。
+
+    2026-12-05 审计发现 npm/package.json 停在 1.0.12 而主版本已到 1.0.18——
+    也就是这条渠道悄悄落后 6 个版本，而门禁从没看过它。
+    """
+    return str(json.loads(read(path))["version"])
+
+
 def readme_version() -> str:
     match = re.search(r"版本号独立于上游（当前 \*\*([0-9]+\.[0-9]+\.[0-9]+)\*\*）", read("README.md"))
     return match.group(1) if match else ""
@@ -96,6 +105,10 @@ def main() -> int:
         "src-tauri/Cargo.toml": cargo_version("src-tauri/Cargo.toml"),
         "src-tauri/tauri.conf.json": tauri_version(),
         "README.md": readme_version(),
+        "npm/package.json": npm_version("npm/package.json"),
+        "npm/platform/workbuddy-switch-tidy-win32-x64/package.json": npm_version(
+            "npm/platform/workbuddy-switch-tidy-win32-x64/package.json"
+        ),
     }
     missing = [path for path, value in fields.items() if not value]
     versions = sorted(set(fields.values()))

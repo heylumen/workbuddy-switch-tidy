@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -47,6 +48,7 @@ import type {
   GithubConfig,
   RateLimitConfig,
   RateLimitHookStatus,
+  SyncDeleteConfig,
   RotateLog,
   RotateStatus,
   TravelConfig,
@@ -2023,6 +2025,86 @@ function RateLimitCard() {
   );
 }
 
+/** 同步删除状态：默认关闭，开启必须二次确认；只影响复制/切换，不主动删正文。 */
+function SyncDeleteCard() {
+  const [config, setConfig] = useState<SyncDeleteConfig | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getSyncDeleteConfig()
+      .then((cfg) => {
+        if (!cancelled) setConfig(cfg);
+      })
+      .catch(() => {
+        if (!cancelled) setConfig({ enabled: false });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function save(enabled: boolean, confirmed: boolean) {
+    setBusy(true);
+    try {
+      setConfig(await api.saveSyncDeleteConfig(enabled, confirmed));
+      toast.success(enabled ? "已开启同步删除状态" : "已关闭同步删除状态");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+      setConfirmOpen(false);
+    }
+  }
+
+  return (
+    <SettingsGroup id="settings-sync-delete" title="同步删除状态">
+      <CardContent className="space-y-0 p-0">
+        <SettingsFieldRow
+          className="border-b-0"
+          label="尊重其他账号的删除"
+          description="默认关闭。开启后，复制或切换时若目标账号已删除同一会话，会跳过复制，不复活已删副本；不会主动删除其他账号的正文。"
+          htmlFor="sync-delete-enabled"
+          operational
+        >
+          <Switch
+            id="sync-delete-enabled"
+            checked={config?.enabled ?? false}
+            disabled={busy || !config}
+            onCheckedChange={(value) => {
+              if (value) {
+                setConfirmOpen(true);
+              } else {
+                void save(false, false);
+              }
+            }}
+            aria-label="启用同步删除状态"
+          />
+        </SettingsFieldRow>
+      </CardContent>
+      <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>开启「同步删除状态」？</AlertDialogTitle>
+            <AlertDialogDescription>
+              开启后，复制或切换账号时，目标账号已删除的同一会话会被跳过，不再自动复活；
+              已有副本的删除状态不会被本设置主动改写。请确认你理解这个行为。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
+            <AlertDialogAction disabled={busy} onClick={() => void save(true, true)}>
+              确认开启
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </SettingsGroup>
+  );
+}
+
 /** 存储管理：按类别查看体积，可回收项移入回收站。 */
 function StorageCard() {
   return (
@@ -2030,6 +2112,88 @@ function StorageCard() {
       <CardContent className="space-y-0 p-0">
         <div className="px-4 py-3 sm:px-5">
           <StorageManager />
+        </div>
+      </CardContent>
+    </SettingsGroup>
+  );
+}
+
+/**
+ * 当前生效上限：把「我设的环境变量为什么没生效」摆到界面上。
+ *
+ * 六个数值上限的非法值一律静默回落默认，调错时没有任何反馈；这里只读展示
+ * 原始值 → 实际生效值，标出被夹取（△）与未生效（✗）。
+ */
+function LimitsCard() {
+  const [report, setReport] = useState<api.EnvCheckReport | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .envCheck()
+      .then((res) => {
+        if (!cancelled) setReport(res);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(api.asError(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const badge = (status: api.EnvCheckEntry["status"]) => {
+    if (status === "invalid") return { label: "未生效", className: "border-destructive/40 text-destructive" };
+    if (status === "clamped") return { label: "已夹取", className: "border-amber-500/40 text-amber-700 dark:text-amber-400" };
+    if (status === "applied") return { label: "已生效", className: "border-emerald-500/40 text-emerald-700 dark:text-emerald-400" };
+    return { label: "默认", className: "border-border text-muted-foreground" };
+  };
+
+  return (
+    <SettingsGroup id="settings-limits" title="当前生效上限">
+      <CardContent className="space-y-3 p-0">
+        <div className="px-4 py-3 sm:px-5">
+          {error && <p className="text-xs text-destructive">{error}</p>}
+          {!report && !error && <p className="text-xs text-muted-foreground">正在读取…</p>}
+          {report && (
+            <>
+              <div className="space-y-1.5">
+                {report.entries.map((entry) => {
+                  const tag = badge(entry.status);
+                  return (
+                    <div key={entry.name} className="rounded-md border p-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-[11px]">{entry.name}</span>
+                        <Badge variant="outline" className={tag.className}>
+                          {tag.label}
+                        </Badge>
+                        <span className="tabular-nums text-[11px] text-muted-foreground">
+                          原始 {entry.raw ?? "（未设置）"} → 生效 {entry.effective}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">{entry.note}</p>
+                    </div>
+                  );
+                })}
+              </div>
+              {report.warnings.length > 0 && (
+                <div className="mt-2 rounded-md border border-destructive/30 bg-destructive/5 p-2">
+                  <p className="text-[11px] font-medium text-destructive">需要处理</p>
+                  <ul className="mt-1 space-y-0.5">
+                    {report.warnings.map((line) => (
+                      <li key={line} className="text-[11px] text-muted-foreground">
+                        {line}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          )}
+          <p className="mt-2 text-[11px] text-muted-foreground">
+            这些上限由环境变量控制，非法值会静默回落默认值；改完需要重启本工具才生效。
+          </p>
         </div>
       </CardContent>
     </SettingsGroup>
@@ -2056,7 +2220,9 @@ export default function SettingsPage() {
         <RateLimitCard />
         {api.isDesktop() || api.isDemoMode() ? <StartupCard /> : null}
         <NotificationHistoryCard />
+        <SyncDeleteCard />
         <StorageCard />
+        <LimitsCard />
         <ErrorLogCard />
         {api.isWebui() && !api.isDemoMode() ? null : <UpdateCard />}
       </div>

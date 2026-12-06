@@ -69,6 +69,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -145,7 +147,12 @@ jobs:
         run: python scripts/check-demo-commands.py
 
       - name: Repair ledger consistency
-        run: python scripts/check-repair-ledger.py
+        run: |
+          python scripts/check-repair-ledger.py --self-test
+          python scripts/check-repair-ledger.py
+
+      - name: CLI write safety
+        run: python scripts/check-cli-safety.py
 
       # 前端调用的 Tauri 命令 / HTTP 接口必须真实存在：tsc 与 cargo 都查不出这类字符串契约。
       # 指标只能下降：静默丢弃/pod 无 unwrap/最大文件行数/TODO 数量。
@@ -175,8 +182,12 @@ jobs:
       - name: Legacy color fallbacks
         run: python scripts/check-legacy-colors.py
 
-      - name: PII scan (README / release body)
-        run: python scripts/check-pii.py README.md
+      - name: PII scan (README / changed files)
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python scripts/check-pii.py README.md
+          python scripts/check-pii.py --changed
 
       # 构建产物必须真的能跑：vite build 成功 ≠ 能运行（2026-11-22 白屏事故）。
       # 断言 window.__WB_MOUNTED__ === true，失败会打印资源 404 / 脚本异常详情。

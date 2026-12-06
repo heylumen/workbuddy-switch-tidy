@@ -66,8 +66,49 @@ fn copy_memory_at(
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("创建工作记忆目录失败：{error}"))?;
     }
-    atomic_write(target, &content).map_err(|error| format!("写入目标工作记忆失败：{error}"))?;
-    Ok((content.len(), backup_path, true))
+    // 追加而非覆盖：目标账号自己的记忆条目不能被源账号冲掉。
+    // 只补「目标里没有的行」（按行去重、保序），空行忽略；目标不存在则整份写入。
+    let existing = target
+        .is_file()
+        .then(|| std::fs::read_to_string(target).ok())
+        .flatten();
+    let merged = match &existing {
+        Some(current) => merge_memory_lines(current, &content),
+        None => content.clone(),
+    };
+    if existing
+        .as_deref()
+        .is_some_and(|current| current.trim_end() == merged.trim_end())
+    {
+        // 源里的行目标已经有了：幂等返回，不写盘、不产生多余备份。
+        return Ok((merged.len(), None, false));
+    }
+    atomic_write(target, &merged).map_err(|error| format!("写入目标工作记忆失败：{error}"))?;
+    Ok((merged.len(), backup_path, true))
+}
+
+/// 合并两份 MEMORY.md：保留目标原有顺序与内容，只追加源里目标没有的非空行。
+fn merge_memory_lines(existing: &str, incoming: &str) -> String {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            seen.insert(trimmed);
+        }
+    }
+    let mut out = existing.trim_end().to_string();
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    for line in incoming.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || seen.contains(trimmed) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 /// 把一个账号的本地工作记忆复制到另一个账号；目标已有内容时先备份。
@@ -141,8 +182,10 @@ mod tests {
         let (bytes, backup, changed) =
             copy_memory_at(&source, &target, &root.join("backups"), "uid-1").unwrap();
         assert!(changed);
-        assert_eq!(bytes, "新记忆".len());
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "新记忆");
+        let merged = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(merged.trim_end(), "旧记忆\n新记忆", "应追加而不是覆盖");
+        assert_eq!(bytes, merged.len());
+        assert!(merged.contains("旧记忆"), "目标原有内容必须保留");
         let backup = backup.expect("应生成备份");
         assert_eq!(std::fs::read_to_string(backup).unwrap(), "旧记忆");
         std::fs::remove_dir_all(root).unwrap();

@@ -42,6 +42,26 @@ enum Location {
 }
 
 const CATEGORIES: &[Category] = &[
+    Category {
+        id: "store-move-backups",
+        label: "迁移前数据库备份",
+        hint: "每次批量迁移前整库备份一份（当前库约 3 MB）；只保留最近 10 批，可安全回收",
+        under: Location::Store,
+        relative: "move-backups",
+        needs_client_closed: false,
+        trashable: true,
+    },
+    Category {
+        id: "store-quarantine",
+        label: "隔离区（会话正文）",
+        hint: "为验证云端回填而移出的会话正文；可随时恢复，确认云端无误后才可清理",
+        under: Location::Store,
+        relative: "quarantine",
+        needs_client_closed: false,
+        // 隔离区是「待验证的正文」，不能一键入回收站：清理必须走 restore-quarantine
+        // 或人工确认，否则界面这一按会让 50 GB 级正文绕过验证流程。
+        trashable: false,
+    },
     // ---- 工具自身（无需关闭客户端）----
     Category {
         id: "store-backups",
@@ -80,6 +100,89 @@ const CATEGORIES: &[Category] = &[
         trashable: true,
     },
     // ---- 客户端可重建的缓存类（需客户端退出）----
+    // ── 2026-12-05 审计补齐：对照 wb-migrate 的模块清单实测，以下 9 个目录此前完全没被统计。
+    // 体积为 2026-12-05 本机实测值，写在 hint 里让用户能对上账。
+    Category {
+        id: "client-blobs",
+        label: "会话附件与产物（blobs）",
+        hint: "消息里的附件/图片/产物正文（实测约 187 MB）；删了不可重建，默认只统计不清理",
+        under: Location::Client,
+        relative: "blobs",
+        needs_client_closed: true,
+        trashable: false,
+    },
+    Category {
+        id: "client-storage",
+        label: "客户端用户数据（storage）",
+        hint: "客户端自身的用户数据目录（实测约 123 MB，含 user-* 子目录）；默认只统计",
+        under: Location::Client,
+        relative: "storage",
+        needs_client_closed: true,
+        trashable: false,
+    },
+    Category {
+        id: "client-changes-index",
+        label: "改动索引（changes-index）",
+        hint: "文件改动的索引（实测约 57 MB）；删掉后客户端会按需重建",
+        under: Location::Client,
+        relative: "changes-index",
+        needs_client_closed: true,
+        trashable: true,
+    },
+    Category {
+        id: "client-clipboard-images",
+        label: "剪贴板图片（clipboard-images）",
+        hint: "粘贴进对话的临时图片（实测约 39 MB）；可回收",
+        under: Location::Client,
+        relative: "clipboard-images",
+        needs_client_closed: false,
+        trashable: true,
+    },
+    Category {
+        id: "client-app",
+        label: "客户端内置资源（app）",
+        hint: "客户端自带资源（实测约 419 MB）；删除会破坏安装，只统计不可清理",
+        under: Location::Client,
+        relative: "app",
+        needs_client_closed: true,
+        trashable: false,
+    },
+    Category {
+        id: "client-appearance",
+        label: "外观资源（appearance-resources）",
+        hint: "主题/壁纸等外观资源（实测约 34 MB）；可重新下载",
+        under: Location::Client,
+        relative: "appearance-resources",
+        needs_client_closed: false,
+        trashable: true,
+    },
+    Category {
+        id: "client-shell-snapshots",
+        label: "终端快照（shell-snapshots）",
+        hint: "命令执行前的 shell 环境快照（实测约 13 MB）；可回收",
+        under: Location::Client,
+        relative: "shell-snapshots",
+        needs_client_closed: false,
+        trashable: true,
+    },
+    Category {
+        id: "client-artifact-index",
+        label: "产物索引（artifact-index）",
+        hint: "产物元数据索引（实测约 12 MB）；删掉后按需重建",
+        under: Location::Client,
+        relative: "artifact-index",
+        needs_client_closed: true,
+        trashable: true,
+    },
+    Category {
+        id: "client-local-storage",
+        label: "本地状态（local_storage）",
+        hint: "客户端本地状态与账号登记（实测约 11 MB）；删除会丢登录态线索，只统计",
+        under: Location::Client,
+        relative: "local_storage",
+        needs_client_closed: true,
+        trashable: false,
+    },
     Category {
         id: "client-cache",
         label: "客户端缓存",
@@ -423,7 +526,7 @@ const TRASH_RETENTION_DEFAULT_DAYS: u32 = 30;
 const TRASH_RETENTION_MAX_DAYS: u32 = 365;
 
 /// 解析保留期（纯函数，便于单测）：空/非法回退默认，越界夹取。
-fn parse_retention_days(raw: Option<&str>) -> u32 {
+pub(crate) fn parse_retention_days(raw: Option<&str>) -> u32 {
     let Some(text) = raw else {
         return TRASH_RETENTION_DEFAULT_DAYS;
     };
@@ -517,6 +620,44 @@ fn copy_dir(source: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+mod new_category_tests {
+    use super::*;
+
+    /// 2026-12-05 审计补齐的 9 个目录必须存在，且「不可清理」的四个不能被标成可清理。
+    #[test]
+    fn audited_directories_are_covered_with_safe_flags() {
+        let want = [
+            ("client-blobs", false),
+            ("client-storage", false),
+            ("client-changes-index", true),
+            ("client-clipboard-images", true),
+            ("client-app", false),
+            ("client-appearance", true),
+            ("client-shell-snapshots", true),
+            ("client-artifact-index", true),
+            ("client-local-storage", false),
+        ];
+        for (id, trashable) in want {
+            let found = CATEGORIES
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap_or_else(|| panic!("缺分类 {id}"));
+            assert_eq!(found.trashable, trashable, "{id} 的 trashable 判定不对");
+            assert!(!found.hint.is_empty(), "{id} 必须有 hint");
+        }
+    }
+
+    /// 分类 id 不得重复：重复会让界面上两个同类条目抢同一个目录。
+    #[test]
+    fn category_ids_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for category in CATEGORIES {
+            assert!(seen.insert(category.id), "分类 id 重复：{}", category.id);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -535,10 +676,29 @@ mod tests {
 
     #[test]
     fn unknown_or_untrashable_category_is_rejected() {
-        for id in ["client-projects", "client-binaries", "not-a-category", ""] {
+        // 隔离区也在其中：隔离是「待验证的正文」，清理必须走 restore-quarantine 或人工确认，
+        // 不能让界面上的一次点击绕过验证流程（曾担心 50 GB 级正文被一键清掉）。
+        for id in [
+            "client-projects",
+            "client-binaries",
+            "store-quarantine",
+            "not-a-category",
+            "",
+        ] {
             let value = move_to_trash(WbVariant::Cn, id);
             assert_eq!(value["ok"], json!(false), "id={id} 不应被允许");
         }
+    }
+
+    /// 隔离区必须出现在体积统计里：否则 50 GB 正文搬进去后，界面就再也看不见它了。
+    #[test]
+    fn quarantine_category_is_visible_but_not_trashable() {
+        let category = CATEGORIES
+            .iter()
+            .find(|item| item.id == "store-quarantine")
+            .expect("隔离区必须是统计分类之一");
+        assert!(!category.trashable, "隔离区不可一键回收");
+        assert_eq!(category.relative, "quarantine");
     }
 
     #[test]

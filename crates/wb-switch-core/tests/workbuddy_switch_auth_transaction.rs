@@ -73,7 +73,7 @@ fn worker() {
             let callback: switch::ProgressFn = Box::new(move |_| {
                 count.fetch_add(1, Ordering::SeqCst);
             });
-            let result = switch::switch_account(Some(&callback), "fixture", false, &[], &[]);
+            let result = switch::switch_account(Some(&callback), "fixture", false, &[], &[], &[]);
             assert!(
                 matches!(result, Err(ref e) if e.starts_with(state_lock::BUSY_PREFIX)),
                 "busy switch must fail before any side effect"
@@ -108,7 +108,7 @@ fn worker() {
                 }
             });
             let result =
-                switch::switch_account(Some(&callback), "fixture", false, &[], &[]).unwrap();
+                switch::switch_account(Some(&callback), "fixture", false, &[], &[], &[]).unwrap();
             assert_eq!(result["ok"], true);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert!(
@@ -124,7 +124,7 @@ fn worker() {
             );
             // A completed update before the next switch must be read afresh.
             account::upsert_account(&fixture("new")).unwrap();
-            switch::switch_account(None, "fixture", false, &[], &[]).unwrap();
+            switch::switch_account(None, "fixture", false, &[], &[], &[]).unwrap();
             let exported = auth_file::read_auth_file(WbVariant::Cn).unwrap();
             assert_eq!(
                 exported["auth"]["accessToken"],
@@ -138,9 +138,28 @@ fn worker() {
         "write-failure" => {
             std::fs::create_dir_all(auth_path.parent().unwrap().parent().unwrap()).unwrap();
             std::fs::write(auth_path.parent().unwrap(), b"not a directory").unwrap();
-            assert!(switch::switch_account(None, "fixture", false, &[], &[]).is_err());
+            assert!(switch::switch_account(None, "fixture", false, &[], &[], &[]).is_err());
             let guard = state_lock::try_auth().expect("Failed switch leaked auth lock");
             drop(guard);
+        }
+        "move-without-restart" => {
+            // restart=false 仍要求迁移：必须显式拒绝并带回理由，不能静默丢意图。
+            let result =
+                switch::switch_account(None, "fixture", false, &["sess-1".to_string()], &[], &[])
+                    .unwrap();
+            let moved = &result["sessionMove"];
+            assert_eq!(moved["error"], switch::MOVE_WITHOUT_RESTART_MESSAGE);
+            // 拒绝时不得出现任何已迁移记录。
+            assert!(moved["moved"].is_null(), "{moved}");
+            // 迁移意图不应连累复制/同步报告。
+            assert!(result["sessionCopy"].is_null());
+            assert!(result["sessionSync"].is_null());
+            // 未重启即未做会话写入：认证仍应切到 fixture 账号。
+            let exported = auth_file::read_auth_file(WbVariant::Cn).unwrap();
+            assert_eq!(
+                exported["auth"]["accessToken"],
+                account::load_accounts()[0]["access_token"]
+            );
         }
         "refresh-waits" => {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -194,7 +213,18 @@ fn worker() {
 
 fn run(mode: &str) {
     let root = std::env::temp_dir().join(format!("wb-switch-auth-test-{}", uuid::Uuid::new_v4()));
-    for suffix in ["", "profile/AppData/Roaming", "profile/AppData/Local"] {
+    // `profile/AppData/Local/CodeBuddyExtension` 代表「客户端已安装」：切换认证前会校验这个树根，
+    // 不存在就拒绝写入（避免在没装客户端的机器上凭空造目录）。夹具必须模拟真实装机状态。
+    for suffix in [
+        "",
+        "profile/AppData/Roaming",
+        "profile/AppData/Local",
+        "profile/AppData/Local/CodeBuddyExtension",
+        // WB_SWITCH_HOME 指向 root，home_dir() 因此是 root（不是 root/profile）：
+        // 认证路径按 home 推导，所以这条树根也要在。
+        "AppData/Local",
+        "AppData/Local/CodeBuddyExtension",
+    ] {
         std::fs::create_dir_all(root.join(suffix)).unwrap();
     }
     let result = child(&root, mode).status().unwrap();
@@ -215,6 +245,11 @@ fn refresh_commit_cannot_land_between_snapshot_and_export() {
 #[test]
 fn export_failure_releases_auth_transaction() {
     run("write-failure");
+}
+
+#[test]
+fn move_without_restart_is_rejected_explicitly() {
+    run("move-without-restart");
 }
 
 #[test]

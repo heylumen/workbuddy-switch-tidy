@@ -52,7 +52,26 @@ pub(crate) fn session_row_owner(paths: &SessionPaths, cid: &str) -> Option<Strin
     .flatten()
 }
 
-/// 在 workbuddy.db 中把源会话行复制为新 id（动态列，覆盖 id/user_id/updated_at，
+/// 该会话行是否已被软删除（`deleted_at` 非空）；行不存在也返回 false。
+///
+/// 复制前用它判断「目标账号是否已主动删过这个副本」；与 `session_row_owner`
+/// 的 `deleted_at IS NULL` 口径互补。
+pub(crate) fn session_row_deleted(paths: &SessionPaths, cid: &str, uid: &str) -> bool {
+    let db = paths.workbuddy_db();
+    let Some(conn) = open_db(&db, true) else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT deleted_at FROM sessions WHERE id = ?1 AND user_id = ?2",
+        rusqlite::params![cid, uid],
+        |row| row.get::<_, Option<i64>>(0),
+    )
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// 在 workbuddy.db 中把源会话行复制为新 id（动态列，覆盖 id/user_id/updated_at、
 /// created_at 透传源值）。
 ///
 /// 跨档时源行与目标行分属两个库：源行从 `source_paths` 读取（跨档用只读连接），

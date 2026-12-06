@@ -10,10 +10,10 @@ use tauri::Emitter;
 use wb_switch_core::modules::{
     account, account_memory, account_merge, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide,
     codebuddy_ide, codebuddy_ide_session, codebuddy_ide_session_sync, credit_usage, credits,
-    error_log, export_import, jetbrains, limits, notifications, oauth, process, rate_limit_events,
-    rate_limit_hook, refresh, rotate, session, session_groups, session_link, storage, switch,
-    token_stats, travel, update, variant::WbVariant, vscode_ext, vscode_session,
-    vscode_session_sync,
+    delete_propagation, error_log, export_import, jetbrains, limits, notifications, oauth, process,
+    rate_limit_events, rate_limit_hook, refresh, rotate, session, session_groups, session_handoff,
+    session_link, session_recover, storage, storage_ownership, storage_trim, switch, token_stats,
+    travel, update, variant::WbVariant, vscode_ext, vscode_session, vscode_session_sync,
 };
 
 #[derive(Serialize)]
@@ -600,6 +600,7 @@ pub async fn switch_account(
     app: tauri::AppHandle,
     account_id: String,
     restart: Option<bool>,
+    move_owner_session_ids: Option<Vec<String>>,
     copy_session_ids: Option<Vec<String>>,
     sync_selections: Option<Value>,
 ) -> Result<Value, String> {
@@ -607,6 +608,7 @@ pub async fn switch_account(
         return Err("缺少 accountId".to_string());
     }
     let restart = restart.unwrap_or(true);
+    let move_ids = move_owner_session_ids.unwrap_or_default();
     let copy_ids = copy_session_ids.unwrap_or_default();
     // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传，
     // 不在命令层做业务判定。
@@ -619,12 +621,20 @@ pub async fn switch_account(
             Some(&progress),
             &account_id,
             restart,
+            &move_ids,
             &copy_ids,
             &sync_selections,
         )
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// 环境变量体检（只读）：上限的原始值与实际生效值。
+#[tauri::command(rename_all = "camelCase")]
+pub fn env_check() -> Value {
+    serde_json::to_value(wb_switch_core::modules::env_check::check())
+        .unwrap_or_else(|_| json!({ "entries": [], "warnings": [] }))
 }
 
 /// GET /api/sessions —— 当前账号的会话列表（`variant` 缺省国内版）。
@@ -635,8 +645,16 @@ pub fn list_sessions(variant: Option<String>) -> Value {
         Some(uid) => json!({
             "sessions": session::list_sessions_for_user(variant, &uid),
             "current": uid,
+            // 与 HTTP 同形：把生效限额带给界面，避免前端写死。
+            "copyLimitBytes": session::copy_max_bytes(),
+            "copyTotalLimitBytes": session::copy_total_max_bytes(),
         }),
-        None => json!({"sessions": [], "current": Value::Null}),
+        None => json!({
+            "sessions": [],
+            "current": Value::Null,
+            "copyLimitBytes": session::copy_max_bytes(),
+            "copyTotalLimitBytes": session::copy_total_max_bytes(),
+        }),
     }
 }
 
@@ -681,6 +699,7 @@ pub fn list_account_sessions(account_id: String, client: Option<String>) -> Resu
 pub async fn copy_sessions(
     target_account_id: String,
     session_ids: Vec<String>,
+    allow_bad_lines: Option<bool>,
 ) -> Result<Value, String> {
     if target_account_id.trim().is_empty() {
         return Err("缺少 targetAccountId".to_string());
@@ -688,10 +707,11 @@ pub async fn copy_sessions(
     if session_ids.is_empty() {
         return Err("缺少 sessionIds".to_string());
     }
+    let allow_bad_lines = allow_bad_lines.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let target = account::find_account(&target_account_id).ok_or("目标账号不存在")?;
         // 档位取目标账号自身（copy_sessions_for_switch 内部判定）。
-        session::copy_sessions_for_switch(&target, &session_ids)
+        session::copy_sessions_for_switch_with_bad_lines(&target, &session_ids, allow_bad_lines)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -706,6 +726,7 @@ pub async fn copy_sessions_cross(
     source_account_id: String,
     target_account_id: String,
     session_ids: Vec<String>,
+    allow_bad_lines: Option<bool>,
 ) -> Result<Value, String> {
     if source_account_id.trim().is_empty() {
         return Err("缺少 sourceAccountId".to_string());
@@ -716,10 +737,11 @@ pub async fn copy_sessions_cross(
     if session_ids.is_empty() {
         return Err("缺少 sessionIds".to_string());
     }
+    let allow_bad_lines = allow_bad_lines.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let source = account::find_account(&source_account_id).ok_or("源账号不存在")?;
         let target = account::find_account(&target_account_id).ok_or("目标账号不存在")?;
-        session::copy_sessions_cross(&source, &target, &session_ids)
+        session::copy_sessions_cross_with_bad_lines(&source, &target, &session_ids, allow_bad_lines)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -818,12 +840,20 @@ pub async fn get_session_group(
     client: String,
     variant_scope: Option<String>,
     group_id: String,
+    fast: Option<bool>,
 ) -> Result<Value, String> {
     let client = session_groups::SessionClient::parse(&client)?;
     let scope = session_groups::parse_variant_scope(variant_scope.as_deref())?;
-    tauri::async_runtime::spawn_blocking(move || session_groups::detail(client, scope, &group_id))
-        .await
-        .map_err(|error| error.to_string())?
+    let fast = fast.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        if fast {
+            session_groups::detail_fast(client, scope, &group_id)
+        } else {
+            session_groups::detail(client, scope, &group_id)
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1000,6 +1030,31 @@ pub async fn unlink_session_group_member(
     .map_err(|error| error.to_string())?
 }
 
+/// 迁移会话归属：把会话改到另一个账号（零拷贝，正文不复制、磁盘不增加）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn move_session_owner(
+    variant: String,
+    source_uid: String,
+    target_uid: String,
+    session_id: String,
+) -> Result<Value, String> {
+    let parsed = session_groups::parse_variant_scope(Some(&variant))?
+        .ok_or_else(|| "缺少档位（cn / ai）".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = session::SessionPaths::for_variant(parsed);
+        session::move_session_owner_at(&paths, parsed, &source_uid, &target_uid, &session_id).map(
+            |outcome| {
+                serde_json::json!({
+                    "sessionId": outcome.session_id,
+                    "title": outcome.title,
+                })
+            },
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// 删除会话组：组内所有成员一起解除关联，只解除管理关系，不删除账号内的会话内容。
 #[tauri::command(rename_all = "camelCase")]
 pub async fn delete_session_group(
@@ -1139,6 +1194,49 @@ pub fn save_rate_limit_config(config: Value) -> Result<Value, String> {
     Ok(crate::modules::config::load_rate_limit_config())
 }
 
+/// GET /api/session/sync-delete/config —— 同步删除状态开关（默认关闭）。
+#[tauri::command]
+pub fn get_sync_delete_config() -> Value {
+    crate::modules::config::load_sync_delete_config()
+}
+
+/// POST /api/session/sync-delete/config —— 保存同步删除开关。
+///
+/// 启用必须带 `confirmed: true`；缺少确认直接拒绝，避免绕过界面二次确认。
+#[tauri::command]
+pub fn save_sync_delete_config(config: Value) -> Result<Value, String> {
+    let enabled = config
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let confirmed = config
+        .get("confirmed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    crate::modules::config::set_sync_delete_enabled(enabled, confirmed)
+}
+
+/// POST /api/session-groups/delete-propagation/preview —— 预览跨账号传播软删。
+#[tauri::command]
+pub fn preview_delete_propagation(
+    group_id: String,
+    variant: Option<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    delete_propagation::preview_delete_propagation(variant, &group_id)
+}
+
+/// POST /api/session-groups/delete-propagation/execute —— 带预览 token 执行传播。
+#[tauri::command]
+pub fn execute_delete_propagation(
+    group_id: String,
+    token: String,
+    variant: Option<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    delete_propagation::execute_delete_propagation(variant, &group_id, &token)
+}
+
 /// POST /api/checkin —— 单账号立即签到。
 #[tauri::command]
 pub async fn checkin(account_id: String) -> Result<Value, String> {
@@ -1257,7 +1355,7 @@ pub fn get_rotate_logs() -> Value {
 #[tauri::command]
 pub async fn refresh_account_token(account_id: String) -> Result<Value, String> {
     let acc = account::find_account(&account_id).ok_or("账号不存在")?;
-    let fresh = refresh::refresh_account_token(acc).await;
+    let fresh = refresh::refresh_account_token_forced(acc).await;
     Ok(account::account_meta(&fresh))
 }
 
@@ -1658,6 +1756,94 @@ pub async fn storage_purge_trash(older_than_days: u32) -> Result<Value, String> 
         .map_err(|e| e.to_string())?
 }
 
+/// 只读测算本批可截断的组（预算 GB + 保留轮次）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn storage_trim_plan(
+    variant: String,
+    budget_gb: f64,
+    turns: usize,
+) -> Result<Value, String> {
+    let parsed = parse_variant_hint(&variant)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = session::SessionPaths::for_variant(parsed);
+        let plan = storage_trim::plan_trim_batch(
+            &paths,
+            parsed,
+            budget_gb.clamp(0.1, 512.0),
+            storage_trim::TrimPolicy {
+                turns: turns.clamp(1, 200),
+                max_lines: 0,
+            },
+        )?;
+        serde_json::to_value(&plan).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 执行截断。`close_client` 时先关客户端，完成后重新拉起（用户是被我们关掉的）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn storage_trim_batch(
+    variant: String,
+    group_ids: Vec<String>,
+    turns: usize,
+    close_client: bool,
+) -> Result<Value, String> {
+    let parsed = parse_variant_hint(&variant)?;
+    if group_ids.is_empty() {
+        return Err("没有指定要截断的组".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if close_client {
+            process::close_workbuddy(parsed, 20)
+                .map_err(|error| format!("关闭客户端失败，本次未执行：{error}"))?;
+        }
+        let paths = session::SessionPaths::for_variant(parsed);
+        let result = storage_trim::execute_trim_batch(
+            &paths,
+            parsed,
+            &group_ids,
+            storage_trim::TrimPolicy {
+                turns: turns.clamp(1, 200),
+                max_lines: 0,
+            },
+            process::is_workbuddy_running,
+        );
+        let relaunched = if close_client {
+            process::launch_workbuddy(parsed, None).is_ok()
+        } else {
+            false
+        };
+        match result {
+            Ok(outcome) => {
+                let mut value =
+                    serde_json::to_value(&outcome).map_err(|error| error.to_string())?;
+                value["relaunched"] = serde_json::json!(relaunched);
+                Ok(value)
+            }
+            Err(error) => Err(error),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 按批次目录整批回滚截断。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn storage_restore_trim(variant: String, dir: String) -> Result<Value, String> {
+    let parsed = parse_variant_hint(&variant)?;
+    if dir.trim().is_empty() {
+        return Err("缺少批次目录".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = session::SessionPaths::for_variant(parsed);
+        let outcome = storage_trim::restore_trim(&paths, std::path::Path::new(dir.trim()))?;
+        serde_json::to_value(&outcome).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn parse_variant_hint(raw: &str) -> Result<wb_switch_core::modules::variant::WbVariant, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "cn" | "" => Ok(wb_switch_core::modules::variant::WbVariant::Cn),
@@ -1735,6 +1921,19 @@ fn resolve_merge_pair(
     Ok((variant, source_uid, target_uid))
 }
 
+/// 归属体检：多少会话正文云端还有、多少只在本地（只读，不改任何文件）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn storage_ownership_audit(variant: String) -> Result<Value, String> {
+    let parsed = parse_variant_hint(&variant)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = session::SessionPaths::for_variant(parsed);
+        let report = storage_ownership::audit_ownership(&paths, parsed, 10)?;
+        serde_json::to_value(&report).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// 扫描「已删除会话的正文残留」（只读）。
 #[tauri::command(rename_all = "camelCase")]
 pub async fn storage_orphan_scan(variant: String) -> Result<Value, String> {
@@ -1751,6 +1950,74 @@ pub async fn storage_orphan_trash(variant: String) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || Ok(storage::trash_orphan_bodies(parsed)))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// 恢复已删除会话的只读计划（正文仍在的才列出）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn session_recover_plan(variant: String) -> Result<Value, String> {
+    let parsed = parse_variant_hint(&variant)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = session::SessionPaths::for_variant(parsed);
+        let plan = session_recover::plan_recover(&paths, parsed)?;
+        serde_json::to_value(plan).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 恢复指定会话：清 `deleted_at`；客户端运行中由 core 拒绝。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn session_recover_execute(
+    variant: String,
+    session_ids: Vec<String>,
+) -> Result<Value, String> {
+    let parsed = parse_variant_hint(&variant)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = session::SessionPaths::for_variant(parsed);
+        let outcome = session_recover::execute_recover(
+            &paths,
+            parsed,
+            &session_ids,
+            process::is_workbuddy_running,
+        )?;
+        serde_json::to_value(outcome).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 两阶段释放第一阶段：把已删除会话正文搬入备份目录（不删数据库行）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn session_purge_execute(
+    variant: String,
+    session_ids: Vec<String>,
+) -> Result<Value, String> {
+    let parsed = parse_variant_hint(&variant)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = session::SessionPaths::for_variant(parsed);
+        let outcome = session_recover::execute_purge(&paths, parsed, &session_ids)?;
+        serde_json::to_value(outcome).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 接续副本：默认只预览（计划 + 简报 + 目标冲突），`execute=true` 才复制并截尾。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn session_handoff(
+    source_account_id: String,
+    target_account_id: String,
+    session_id: String,
+    turns: usize,
+    execute: bool,
+) -> Result<Value, String> {
+    let source = account::find_account(&source_account_id).ok_or("源账号不存在")?;
+    let target = account::find_account(&target_account_id).ok_or("目标账号不存在")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        session_handoff::handoff_to_account(&source, &target, &session_id, turns, execute)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 导出指定会话为 Markdown（只读）。

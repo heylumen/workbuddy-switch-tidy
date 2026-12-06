@@ -124,6 +124,10 @@ export interface Session {
   cwd: string;
   updatedAt: number;
   hasHistory: boolean;
+  /** 正文体积（字节）。复制会产生同等体积的副本，界面据此提示占用。 */
+  bodyBytes?: number;
+  /** 所在关联组的活跃成员数（<2 或未关联时为 0）：提示「这段对话已在 N 个账号有副本」。 */
+  linkedMembers?: number;
   /** WorkBuddy playground（侧栏「任务」）；缺省视为空间会话。 */
   isPlayground?: boolean;
 }
@@ -155,6 +159,8 @@ export interface CopyResult {
   cleanupState?: SessionBackupCleanupState;
   /** 清理失败原因（`cleanupState` 为 pending 时有值）。 */
   cleanupError?: string;
+  /** 用户确认容错复制时被跳过、但原样保留在副本里的坏行。 */
+  badLines?: { line: number; byteOffset: number; error: string }[];
 }
 
 /** 目标账号上已有真实有效的副本：复用而不是重复复制。 */
@@ -242,6 +248,8 @@ export interface SessionCopyReport {
   targetVariant?: WbVariant;
   copied?: CopyResult[];
   alreadyLinked?: LinkedCopyResult[];
+  /** 目标账号已删除、按同步删除设置跳过的会话。 */
+  skippedDeleted?: { id: string; sessionId: string; groupId: string; reason: string }[];
   errors?: { id: string; error: string }[];
   /** 仍有未完成的会话写入时为 true（失败项可重试，不会产生第二个副本）。 */
   needsRecovery?: boolean;
@@ -431,6 +439,8 @@ export interface SessionGroupList {
 export interface SessionGroupDetail extends SessionGroupSummary {
   members: SessionGroupMemberDetail[];
   addTargets: AccountMeta[];
+  /** 快速路径：成员已返回，正文校验仍在后台进行。 */
+  contentPending?: boolean;
   divergence?: {
     commonMemberIds: string[];
     branches: string[][];
@@ -449,6 +459,30 @@ export interface SessionGroupPairPreview {
   reason: string;
   recordCount: { source: number; target: number; baseline: number | null } | null;
   extraTargetCount: number;
+}
+
+/** B-16：跨账号传播软删的成员快照。 */
+export interface DeletePropagationMember {
+  memberId: string;
+  uid: string;
+  sessionId: string;
+  deletedAt: number | null;
+}
+
+export interface DeletePropagationPreview {
+  groupId: string;
+  variant: WbVariant;
+  deleted: DeletePropagationMember[];
+  targets: DeletePropagationMember[];
+  token: string;
+  advice: string;
+}
+
+export interface DeletePropagationResult {
+  groupId: string;
+  deleted: string[];
+  backupDir: string;
+  advice: string;
 }
 
 /** One read-only plan for making every active copy match a chosen group member. */
@@ -514,10 +548,22 @@ export interface SwitchResult {
   /** 目标账号自身档位；缺省按国内版处理。 */
   variant?: WbVariant;
   backup: string | null;
+  /** 归属迁移报告（未勾选迁移时不返回）。迁移逐条执行，失败原因必须能追。 */
+  sessionMove?: SessionMoveReport;
   sessionCopy?: SessionCopyReport;
   /** 本次的会话同步报告（未勾选同步时不返回）；含跳过与失败原因，不只是成功数。 */
   sessionSync?: SessionSyncReport;
   sessionRecovery?: SessionRecoveryReport;
+}
+
+/** 切换时的归属迁移报告：`moved` 是已改 owner 的会话，`failed` 带原因。 */
+export interface SessionMoveReport {
+  moved: { sessionId: string; title: string }[];
+  failed: { sessionId: string; error: string }[];
+  /** 本轮保留策略清掉的旧备份批次数（0 表示未达上限）。 */
+  prunedBackups?: number;
+  /** restart=false 时整批被拒绝，只有这一条 error。 */
+  error?: string;
 }
 
 export interface CheckinConfig {
@@ -628,6 +674,12 @@ export interface RateLimitConfig {
    * CLI / WorkBuddy 的 hook 实时上报与未接 hook 时的日志兜底不变。
    */
   scanIdeLogs: boolean;
+}
+
+/** 同步删除状态开关（`~/.wb-switch/sync_delete_config.json`，默认关闭）。 */
+export interface SyncDeleteConfig {
+  enabled: boolean;
+  updatedAt?: number;
 }
 
 export interface AutoRotateConfig {

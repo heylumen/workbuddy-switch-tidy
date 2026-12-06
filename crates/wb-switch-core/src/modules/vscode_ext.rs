@@ -911,7 +911,7 @@ fn launch_vscode(inst: &RunningInstance) -> Result<(), String> {
 /// 重开候选，按优先级排列。
 ///
 /// 先试关闭前记录的路径；它可能不可用——旧版本按 UTF-8 解码 PowerShell 输出，非 ASCII
-/// 用户目录会被写成替换字符（`C:\Users\???\…`），拿它 spawn 只会得到「系统找不到指定的
+/// 用户目录会被写成替换字符（`C:/Users/???\…`），拿它 spawn 只会得到「系统找不到指定的
 /// 路径」。那就退到 VS Code 系 CLI：CLI 走自己的安装信息，不受这个问题影响，而且无参启动
 /// 会恢复上次的窗口。
 ///

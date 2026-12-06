@@ -312,12 +312,103 @@ fn copy(env: &Env, target_uid: &str, ids: &[&str]) -> Value {
     .unwrap()
 }
 
+/// 坏行默认拒绝；明确确认后原样保留坏行继续复制，并逐行上报。
+#[test]
+fn copy_bad_line_requires_confirmation_then_preserves_it() {
+    let env = ready_env("copy-bad-line");
+    let path = find_project_jsonl(&env.paths(), "sess-1").expect("source body");
+    let mut body = std::fs::read_to_string(&path).unwrap();
+    body.push_str("{\"type\":\"user\",\"sessionId\":\"sess-1\",\"text\":\n");
+    std::fs::write(&path, body).unwrap();
+
+    let ids = vec!["sess-1".to_string()];
+    let refused = copy_sessions_for_switch_at(
+        &env.paths(),
+        WbVariant::Cn,
+        &env.target("uid-b"),
+        &ids,
+        |_| false,
+    )
+    .unwrap();
+    let reason = refused["errors"][0]["error"].as_str().unwrap_or_default();
+    assert!(reason.contains("坏行"), "{reason}");
+    assert!(reason.contains("字节"), "{reason}");
+
+    let report = copy_sessions_for_switch_at_with_options(
+        &env.paths(),
+        WbVariant::Cn,
+        &env.target("uid-b"),
+        &ids,
+        |_| false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(report["copied"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["copied"][0]["badLines"].as_array().unwrap().len(), 1);
+    let new_id = report["copied"][0]["newId"].as_str().unwrap();
+    let copied = find_project_jsonl(&env.paths(), new_id).expect("target body");
+    let copied_text = std::fs::read_to_string(copied).unwrap();
+    assert!(
+        copied_text.contains("\"text\":\n"),
+        "坏行必须原样保留，不能丢弃或改写"
+    );
+}
+
+/// 坏行复制在正文未写就中断：恢复必须按容错口径补写，不能因严格读取失败而放弃。
+#[test]
+fn recovery_resumes_tolerant_copy_after_body_missing() {
+    let env = ready_env("recovery-tolerant-copy");
+    let source_path = find_project_jsonl(&env.paths(), "sess-1").expect("source body");
+    let mut body = std::fs::read_to_string(&source_path).unwrap();
+    body.push_str("{\"type\":\"user\",\"sessionId\":\"sess-1\",\"text\":\n");
+    std::fs::write(&source_path, body).unwrap();
+    let ids = vec!["sess-1".to_string()];
+    let report = copy_sessions_for_switch_at_with_options(
+        &env.paths(),
+        WbVariant::Cn,
+        &env.target("uid-b"),
+        &ids,
+        |_| false,
+        true,
+    )
+    .unwrap();
+    let new_id = report["copied"][0]["newId"]
+        .as_str()
+        .expect("copied id")
+        .to_string();
+    let target_path = find_project_jsonl(&env.paths(), &new_id).expect("target body");
+    std::fs::remove_file(&target_path).unwrap();
+    let mut operation = session_link::scan_operations(&env.paths())
+        .operations
+        .into_iter()
+        .find(|operation| operation.target.session_id == new_id)
+        .expect("operation");
+    operation.phase = OpPhase::Prepared;
+    session_link::save_operation(&env.paths(), &operation).unwrap();
+
+    let recovery = recover_pending_session_operations_at(&env.paths(), WbVariant::Cn);
+    assert!(
+        recovery.is_clean(),
+        "坏行恢复不应失败：{:?}",
+        recovery.needs_recovery
+    );
+    assert_eq!(recovery.recovered, vec![operation.operation_id.clone()]);
+    assert!(find_project_jsonl(&env.paths(), &new_id).is_some());
+}
+
 /// 复制到“目标已有等价隐藏副本”的账号时，应恢复该副本并复用，不新建。
 #[test]
 fn copy_restores_hidden_equivalent_target_instead_of_creating_new() {
     let env = ready_env("copy-hidden-equivalent");
     env.add_session("sess-b", "uid-b", "标题一");
-    env.add_body("sess-b", &body_text("sess-b"));
+    // 目标隐藏副本带 v2 会剥离的噪声：旧实现按 v1 读取会把等价副本判成不一致。
+    env.add_body(
+        "sess-b",
+        &format!(
+            "{} {{\"type\":\"file-history-snapshot\",\"sessionId\":\"sess-b\",\"data\":{{}}}}\n",
+            body_text("sess-b")
+        ),
+    );
     let conn = Connection::open(env.paths().workbuddy_db()).unwrap();
     conn.execute("UPDATE sessions SET deleted_at = 1 WHERE id = 'sess-b'", [])
         .unwrap();
@@ -386,6 +477,71 @@ fn copy_restores_hidden_equivalent_target_instead_of_creating_new() {
             .state,
         MemberState::Active
     );
+}
+
+/// B-16：目标账号已删副本，开启同步删除后跳过复制，不复活、不新建。
+#[test]
+fn copy_skips_target_deleted_when_sync_delete_enabled() {
+    let env = ready_env("copy-sync-delete");
+    env.add_session("sess-b", "uid-b", "标题一");
+    env.add_body("sess-b", &body_text("sess-b"));
+    let conn = Connection::open(env.paths().workbuddy_db()).unwrap();
+    conn.execute("UPDATE sessions SET deleted_at = 1 WHERE id = 'sess-b'", [])
+        .unwrap();
+    drop(conn);
+
+    session_link::with_link_store_write(&env.paths(), |store| {
+        store.groups.push(LinkGroup {
+            id: "g-sync-delete".to_string(),
+            variant: WbVariant::Cn,
+            created_at: 1,
+            members: vec![
+                LinkMember {
+                    member_id: "m-a".to_string(),
+                    account_id: Some("acc-uid-a".to_string()),
+                    uid: "uid-a".to_string(),
+                    session_id: "sess-1".to_string(),
+                    variant: None,
+                    state: MemberState::Active,
+                    linked_at: 1,
+                    last_synced_at: None,
+                },
+                LinkMember {
+                    member_id: "m-b".to_string(),
+                    account_id: Some("acc-uid-b".to_string()),
+                    uid: "uid-b".to_string(),
+                    session_id: "sess-b".to_string(),
+                    variant: None,
+                    state: MemberState::Active,
+                    linked_at: 1,
+                    last_synced_at: None,
+                },
+            ],
+            pair_bases: vec![],
+        });
+        Ok(())
+    })
+    .unwrap();
+
+    crate::modules::config::set_test_sync_delete(Some(true));
+    let report = copy(&env, "uid-b", &["sess-1"]);
+    crate::modules::config::set_test_sync_delete(None);
+
+    assert_eq!(
+        report["skippedDeleted"][0]["sessionId"], "sess-b",
+        "{report}"
+    );
+    assert_eq!(report["copied"].as_array().unwrap().len(), 0, "{report}");
+    assert_eq!(env.body_files().len(), 2, "不得新建第三份正文");
+    let conn = Connection::open(env.paths().workbuddy_db()).unwrap();
+    let deleted: Option<i64> = conn
+        .query_row(
+            "SELECT deleted_at FROM sessions WHERE id='sess-b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(deleted.is_some(), "目标删除状态必须保留");
 }
 
 // ---------------------------------------------------------------------------
@@ -1131,6 +1287,230 @@ fn copy_back_reuses_original_session() {
     assert_eq!(env.store().groups[0].members.len(), 2);
 }
 
+/// 复制只改写每条记录的 sessionId 字段，**消息正文里出现的同一串 id 必须原样保留**。
+///
+/// 摘要 v2 按字段归一，因此「正文保留原文」与「副本与源判为同一内容」可以同时成立；
+/// 旧的全文替换（snapshot.text.replace）会把用户写进对话里的 id 一起改掉，属内容篡改。
+#[test]
+fn copy_keeps_message_text_and_only_rewrites_session_id_field() {
+    let env = ready_env("id-in-text");
+    env.add_session("sess-id", "uid-a", "标题-id");
+    env.add_body(
+        "sess-id",
+        &body_text_with("sess-id", "会话 id 是 sess-id，这行必须原样保留"),
+    );
+
+    let report = copy(&env, "uid-b", &["sess-id"]);
+    let new_id = env.first_copy_id(&report);
+    let body = std::fs::read_to_string(env.body_path(&new_id)).unwrap();
+
+    let lines: Vec<serde_json::Value> = body
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(!lines.is_empty(), "副本正文不应为空");
+    for line in &lines {
+        assert_eq!(
+            line.get("sessionId").and_then(|v| v.as_str()),
+            Some(new_id.as_str()),
+            "每条记录的 sessionId 字段应改写为新 id"
+        );
+    }
+    let text = lines
+        .iter()
+        .filter_map(|line| line.get("text").and_then(|v| v.as_str()))
+        .collect::<Vec<_>>()
+        .join("|");
+    assert!(
+        text.contains("sess-id"),
+        "消息正文里的 id 文字必须原样保留，实际：{text}"
+    );
+    assert!(
+        !text.contains(new_id.as_str()),
+        "正文里不应出现被替换成的新 id，实际：{text}"
+    );
+}
+
+/// 迁移归属：只改 sessions.user_id，正文一个字节不动、也不新增文件。
+#[test]
+fn move_session_owner_changes_attribution_without_copying_body() {
+    let env = ready_env("move-ok");
+    let before = std::fs::read(env.body_path("sess-1")).unwrap();
+    let files_before = env.body_files().len();
+
+    let outcome =
+        move_session_owner_at(&env.paths(), WbVariant::Cn, "uid-a", "uid-b", "sess-1").unwrap();
+    assert_eq!(outcome.session_id, "sess-1");
+
+    assert!(env.rows_for("uid-a").is_empty(), "来源账号不应再有该会话");
+    assert_eq!(env.rows_for("uid-b"), vec!["sess-1".to_string()]);
+    assert_eq!(
+        std::fs::read(env.body_path("sess-1")).unwrap(),
+        before,
+        "正文不应被改写"
+    );
+    assert_eq!(env.body_files().len(), files_before, "不应新增正文文件");
+}
+
+/// 批量迁移：多个会话共用**一份**数据库备份（单条入口会各备份一次，13 个会话
+/// 就是 13 份 3 MB 的库，与「省磁盘」目标相反）。
+#[test]
+fn batch_move_owner_backs_up_database_once() {
+    let env = ready_env("move-batch");
+    env.add_session("sess-2", "uid-a", "标题二");
+    env.add_body("sess-2", &body_text("sess-2"));
+    let backups = env.paths().store_root.join("move-backups");
+
+    let batch = move_session_owners_batch(
+        &env.paths(),
+        WbVariant::Cn,
+        "uid-a",
+        "uid-b",
+        &["sess-1".to_string(), "sess-2".to_string()],
+    );
+
+    assert_eq!(batch.failed.len(), 0, "{:?}", batch.failed);
+    assert_eq!(batch.moved.len(), 2, "两个会话都应迁移");
+    let backup = batch.backup.expect("批量迁移必须给出回滚点");
+    assert!(backup.is_file(), "备份库应存在");
+    let dirs = std::fs::read_dir(&backups)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .count();
+    assert_eq!(dirs, 1, "整批只应产生一个备份目录，实际 {dirs}");
+    // 两条迁移都应生效，且正文未被复制。
+    let conn = Connection::open(env.paths().workbuddy_db()).unwrap();
+    for id in ["sess-1", "sess-2"] {
+        let owner: String = conn
+            .query_row("SELECT user_id FROM sessions WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(owner, "uid-b", "{id} 的归属应已迁移");
+    }
+}
+
+/// 迁移备份只保留最近若干批：不设上限会随每次切换缓慢漏盘（13 会话 ≈ 41 MB/次）。
+///
+/// 直接测保留函数并显式传 keep —— 不用环境变量，避免并行用例互相影响。
+#[test]
+fn move_backup_prune_keeps_latest_batches() {
+    let env = ready_env("move-prune");
+    let root = env.paths().store_root.join("move-backups");
+    for index in 0..5 {
+        let dir = root.join(format!("batch-{index}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("workbuddy.db"), b"old").unwrap();
+        // 拉开 mtime，保证排序确定（默认按修改时间降序保留）。
+        let stamp =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(index as u64 + 1);
+        if let Ok(file) = std::fs::File::options()
+            .write(true)
+            .open(dir.join("workbuddy.db"))
+        {
+            let _ = file.set_modified(stamp);
+        }
+        let _ = std::fs::File::open(&dir).and_then(|file| file.set_modified(stamp));
+    }
+
+    let removed = prune_move_backups(&env.paths(), 2);
+    assert_eq!(removed, 3, "5 批保留 2 批，应删 3 批");
+    let left: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(
+        left.contains(&"batch-4".to_string()),
+        "最新一批必须保留：{left:?}"
+    );
+    assert!(left.contains(&"batch-3".to_string()), "{left:?}");
+    // 再跑一次不应再删（幂等）。
+    assert_eq!(prune_move_backups(&env.paths(), 2), 0);
+}
+
+/// 关联组成员不能直接迁移：组成员身份以 uid 为准，改完组内会身份错乱。
+#[test]
+fn move_session_owner_rejects_linked_member() {
+    let env = ready_env("move-linked");
+    copy(&env, "uid-b", &["sess-1"]);
+    assert_eq!(env.store().groups.len(), 1, "前置：应已建立关联组");
+
+    let error =
+        move_session_owner_at(&env.paths(), WbVariant::Cn, "uid-a", "uid-c", "sess-1").unwrap_err();
+    assert!(error.contains("关联组"), "{error}");
+    // 拒绝后归属必须原样不动
+    assert_eq!(env.rows_for("uid-a"), vec!["sess-1".to_string()]);
+}
+
+/// 已登记云端映射的会话不能本地改归属：会被云端回写覆盖。
+#[test]
+fn move_session_owner_rejects_cloud_mapped_session() {
+    let env = ready_env("move-cloud");
+    let conn = Connection::open(env.paths.edge_sync_db(WbVariant::Cn)).unwrap();
+    conn.execute(
+        "INSERT INTO edge_sync_mapping (session_id, conversation_id) VALUES ('sess-1', 'conv-1')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let error =
+        move_session_owner_at(&env.paths(), WbVariant::Cn, "uid-a", "uid-b", "sess-1").unwrap_err();
+    assert!(error.contains("云端"), "{error}");
+    assert_eq!(env.rows_for("uid-a"), vec!["sess-1".to_string()]);
+}
+
+/// 复制体积上限的解析与夹取：默认 512，低于 64 抬到下限，高于 4096 压到上限。
+#[test]
+fn copy_size_limit_parses_and_clamps() {
+    assert_eq!(parse_copy_max_mb(None), 512);
+    assert_eq!(parse_copy_max_mb(Some("256")), 256);
+    assert_eq!(parse_copy_max_mb(Some("8")), 64);
+    assert_eq!(parse_copy_max_mb(Some("99999")), 4096);
+    assert_eq!(parse_copy_max_mb(Some("abc")), 512);
+}
+
+/// 复制总量上限：默认 20GB，1–512 夹取；超限文案必须同时给出体积、上限与替代做法。
+#[test]
+fn copy_total_limit_parses_and_explains_overflow() {
+    const GB: u64 = 1024 * 1024 * 1024;
+    assert_eq!(parse_copy_total_max_gb(None), 20);
+    assert_eq!(parse_copy_total_max_gb(Some("35")), 35);
+    assert_eq!(parse_copy_total_max_gb(Some("0")), 1);
+    assert_eq!(parse_copy_total_max_gb(Some("9999")), 512);
+    assert_eq!(parse_copy_total_max_gb(Some("abc")), 20);
+
+    // 恰好等于上限不算超限（边界必须放行，否则"刚好的量"会被拦）。
+    assert!(copy_total_error(20 * GB, 3, 20 * GB).is_none());
+    let message = copy_total_error(21 * GB, 13, 20 * GB).expect("超限必须拒绝");
+    assert!(message.contains("13 个会话副本"), "{message}");
+    assert!(message.contains("21.0 GB"), "{message}");
+    assert!(message.contains("20 GB"), "{message}");
+    // 拒绝时必须给出零拷贝替代，否则用户只会去调环境变量。
+    assert!(message.contains("迁移"), "{message}");
+    assert!(message.contains(COPY_TOTAL_MAX_GB_ENV), "{message}");
+}
+
+#[test]
+fn move_session_owner_rejects_same_account() {
+    let env = ready_env("move-same");
+    let error =
+        move_session_owner_at(&env.paths(), WbVariant::Cn, "uid-a", "uid-a", "sess-1").unwrap_err();
+    assert!(error.contains("相同"), "{error}");
+}
+
+#[test]
+fn move_session_owner_rejects_missing_session() {
+    let env = ready_env("move-missing");
+    let error =
+        move_session_owner_at(&env.paths(), WbVariant::Cn, "uid-a", "uid-b", "nope").unwrap_err();
+    assert!(error.contains("不存在"), "{error}");
+}
+
 #[test]
 fn chain_a_to_b_then_a_to_c_then_b_to_c_reuses_existing_copy() {
     let env = ready_env("chain");
@@ -1773,6 +2153,38 @@ fn recovery_abandons_prepared_operation_when_source_is_gone() {
     assert_eq!(env.body_files().len(), 1);
 }
 
+/// 正文已写、阶段未推进但内容未被改动：必须按 v2 摘要识别为一致并补完，
+/// 不能因为恢复路径误用 v1 而报“目标内容与操作记录不一致”。
+#[test]
+fn recovery_resumes_unchanged_body_after_body_written() {
+    let env = ready_env("recovery-unchanged-body");
+    // 加入 v2 会剥离的噪声记录：旧恢复路径按 v1 读目标，会把未改动误判为不一致。
+    let source_path = find_project_jsonl(&env.paths(), "sess-1").expect("source body");
+    let mut body = std::fs::read_to_string(&source_path).unwrap();
+    body.push_str("{\"type\":\"file-history-snapshot\",\"sessionId\":\"sess-1\",\"data\":{}}\n");
+    std::fs::write(&source_path, body).unwrap();
+    let first = copy(&env, "uid-b", &["sess-1"]);
+    let new_id = env.first_copy_id(&first);
+    let paths = env.paths();
+    let mut operation = session_link::scan_operations(&paths)
+        .operations
+        .into_iter()
+        .find(|operation| operation.target.session_id == new_id)
+        .expect("应能找到该副本的操作记录");
+    operation.phase = OpPhase::BodyWritten;
+    session_link::save_operation(&paths, &operation).unwrap();
+
+    let report = recover_pending_session_operations_at(&paths, WbVariant::Cn);
+    assert!(
+        report.is_clean(),
+        "正文未改动时应能恢复，实际：{:?}",
+        report.needs_recovery
+    );
+    assert_eq!(report.recovered, vec![operation.operation_id.clone()]);
+    assert!(session_link::pending_operations(&paths, WbVariant::Cn).is_empty());
+    assert_eq!(env.body_files().len(), 2, "不得产生第二个副本");
+}
+
 #[test]
 fn recovery_stops_when_intermediate_body_was_modified() {
     let env = ready_env("recovery-stop");
@@ -1998,11 +2410,72 @@ fn session_display_title_prefers_custom_title() {
 fn claw_workspace_detected_by_folder_name() {
     assert!(is_claw_workspace("/Users/apple/WorkBuddy/Claw"));
     assert!(is_claw_workspace("/Users/apple/WorkBuddy/claw/"));
-    assert!(is_claw_workspace(r"C:\Users\me\WorkBuddy\Claw"));
+    assert!(is_claw_workspace(r"C:\WorkBuddyData\fixture\Claw"));
     assert!(!is_claw_workspace("/Users/apple/WorkBuddy/ClawBot"));
     assert!(!is_claw_workspace(
         "/Users/apple/Documents/AI-PROJECT/LetterTotTown"
     ));
+}
+
+/// 列表要能回答「这段对话已经在几个账号有副本」：只数活跃成员，单成员组不提示，
+/// 历史失效成员（stale）不计入 —— 那是已经不可用的副本，不该劝退用户复制。
+#[test]
+fn list_sessions_reports_linked_member_count() {
+    let env = ready_env("list-linked-count");
+    env.add_session("sess-b", "uid-b", "标题一");
+    env.add_body("sess-b", &body_text("sess-b"));
+    let member = |member_id: &str, uid: &str, session_id: &str, state: MemberState| LinkMember {
+        member_id: member_id.to_string(),
+        account_id: Some(format!("acc-{uid}")),
+        uid: uid.to_string(),
+        session_id: session_id.to_string(),
+        variant: None,
+        state,
+        linked_at: 1,
+        last_synced_at: None,
+    };
+    session_link::with_link_store_write(&env.paths(), |store| {
+        // 3 活跃 + 1 stale：对外应报 3。
+        store.groups.push(LinkGroup {
+            id: "g-count".to_string(),
+            variant: WbVariant::Cn,
+            created_at: 1,
+            members: vec![
+                member("m-1", "uid-a", "sess-1", MemberState::Active),
+                member("m-2", "uid-b", "sess-b", MemberState::Active),
+                member("m-3", "uid-c", "sess-c", MemberState::Active),
+                member("m-4", "uid-d", "sess-d", MemberState::Stale),
+            ],
+            pair_bases: vec![],
+        });
+        // 只有一个活跃成员的组：不算「已在多账号」，必须报 0。
+        store.groups.push(LinkGroup {
+            id: "g-single".to_string(),
+            variant: WbVariant::Cn,
+            created_at: 1,
+            members: vec![member("m-s", "uid-a", "sess-solo", MemberState::Active)],
+            pair_bases: vec![],
+        });
+        Ok(())
+    })
+    .unwrap();
+
+    let sessions = list_sessions_for_user_at(&env.paths(), "uid-a");
+    let by_id: std::collections::HashMap<String, i64> = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["id"].as_str().unwrap_or_default().to_string(),
+                item["linkedMembers"].as_i64().unwrap_or(-1),
+            )
+        })
+        .collect();
+    assert_eq!(by_id.get("sess-1"), Some(&3), "活跃成员 3 个（stale 不计）");
+    // 库里没有 sess-solo 这一行，这里只验证「未出现在列表里的会话不会被凭空造出来」。
+    assert!(!by_id.contains_key("sess-solo"));
+    assert_eq!(by_id.len(), 1, "只有 uid-a 名下的那一行");
 }
 
 #[test]
@@ -2012,10 +2485,15 @@ fn list_sessions_marks_has_history() {
     assert_eq!(sessions.as_array().unwrap().len(), 1);
     assert_eq!(sessions[0]["id"], "sess-1");
     assert_eq!(sessions[0]["hasHistory"], true);
+    // 体积随行返回：界面要靠它提示「这一批复制会占多少空间」。
+    let body_len = std::fs::metadata(env.body_path("sess-1")).unwrap().len();
+    assert_eq!(sessions[0]["bodyBytes"], body_len);
 
     std::fs::remove_file(env.body_path("sess-1")).unwrap();
     let sessions = list_sessions_for_user_at(&env.paths(), "uid-a");
     assert_eq!(sessions[0]["hasHistory"], false);
+    // 正文不存在时体积归零，不能沿用旧值。
+    assert_eq!(sessions[0]["bodyBytes"], 0);
 }
 
 #[test]
@@ -3913,7 +4391,7 @@ fn sync_rejects_forged_or_mismatched_preview_token() {
     let (group_id, token, target_id) = fast_forward_scene(&env);
 
     for forged in [
-        "11111111-2222-3333-4444-555555555555",
+        "fixture-preview-token",
         "../../../../etc/passwd",
         "sess-1.json",
     ] {
@@ -4384,9 +4862,9 @@ fn sync_selection_parsing_rejects_invalid_input() {
         .contains("必须是数组"));
 
     let parsed = parse_sync_selections(Some(&json!([
-            {"groupId": "g-1", "previewToken": "11111111-2222-3333-4444-555555555555", "mode": "overwrite"}
-        ])))
-        .unwrap();
+        {"groupId": "g-1", "previewToken": "fixture-preview-token", "mode": "overwrite"}
+    ])))
+    .unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].group_id, "g-1");
     assert_eq!(parsed[0].mode, SyncMode::Overwrite);
@@ -6731,4 +7209,25 @@ fn markdown_export_keeps_readable_text_and_skips_noise() {
     assert!(markdown.contains("### assistant"));
     assert!(markdown.contains("收到"));
     assert!(!markdown.contains("tool_call"));
+}
+
+#[test]
+fn markdown_export_reports_bad_line_number_and_byte_offset() {
+    let first =
+        r#"{"role":"user","content":[{"type":"text","text":"ok"}],"timestamp":1760000000000}"#;
+    let bad = r#"{"role":"assistant","content":"#;
+    let third = r#"{"role":"assistant","content":[{"type":"text","text":"after"}],"timestamp":1760000003000}"#;
+    let jsonl = format!("{first}\n{bad}\n{third}\n");
+    let bad_offset = first.len() as u64 + 1;
+    let export =
+        crate::modules::session::markdown_from_jsonl(&jsonl, "sid-1", "标题", "uid-1", "cn");
+    assert_eq!(export.bad_lines.len(), 1);
+    assert_eq!(export.bad_lines[0].line, 2);
+    assert_eq!(export.bad_lines[0].byte_offset, bad_offset);
+    assert!(export
+        .read_error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("第 2 行"));
+    assert!(export.markdown.contains("after"), "坏行之后的内容仍应导出");
 }

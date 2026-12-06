@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use crate::modules::account::{build_auth_headers, upsert_account};
+use crate::modules::account_circuit;
 use crate::modules::config::{http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard};
 use crate::modules::error_log;
 
@@ -38,6 +39,29 @@ fn persist_account(account: &Value, stage: &str) {
     if let Err(error) = upsert_account(account) {
         error_log::record("refresh", "账号凭据落盘失败", &format!("{stage}：{error}"));
     }
+}
+
+fn record_circuit_failure(account: &Value, reason: &str) {
+    if let Err(error) = account_circuit::record_failure(account, reason) {
+        // 熔断状态落盘失败不能阻断刷新本身；留痕便于定位状态文件权限/磁盘问题。
+        error_log::record("refresh", "熔断状态落盘失败", &error);
+    }
+}
+
+fn record_circuit_success(account: &Value) {
+    if let Err(error) = account_circuit::record_success(account) {
+        error_log::record("refresh", "熔断状态清理失败", &error);
+    }
+}
+
+fn paused_account(mut account: Value, remaining_ms: i64) -> Value {
+    if let Some(map) = account.as_object_mut() {
+        map.insert(
+            "refresh_paused_remaining_ms".to_string(),
+            json!(remaining_ms.max(0)),
+        );
+    }
+    account
 }
 
 /// 每个账号一把刷新锁：同一账号的刷新必须串行。
@@ -227,8 +251,21 @@ fn refresh_headers(account: &Value, refresh_token: &str) -> HashMap<String, Stri
 
 /// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），成功则落盘并返回新账号。
 ///
-/// 刷新失败（refresh token 失效等）时给账号标记 needs_relogin，避免无限重试。
-pub async fn refresh_account_token(mut account: Value) -> Value {
+/// 这是**自动刷新**入口：连续失败 3 次后熔断 30 分钟，暂停期内不发请求。
+/// 用户手动刷新走 [`refresh_account_token_forced`]，不受暂停限制。
+pub async fn refresh_account_token(account: Value) -> Value {
+    if let Some(remaining) = account_circuit::pause_remaining_ms(&account, now_ms()) {
+        return paused_account(account, remaining);
+    }
+    refresh_account_token_inner(account).await
+}
+
+/// 手动刷新入口：绕过熔断，但失败仍继续计数。
+pub async fn refresh_account_token_forced(account: Value) -> Value {
+    refresh_account_token_inner(account).await
+}
+
+async fn refresh_account_token_inner(mut account: Value) -> Value {
     // 跨进程认证锁：与 switch_account 的快照/导出互斥，避免切换写回刷新前的旧令牌。
     let _auth_guard =
         match crate::modules::auth_transaction::wait_auth(std::time::Duration::from_secs(30)).await
@@ -255,6 +292,7 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
             .and_then(Value::as_i64)
             .unwrap_or(0);
         if before > 0 && after > before {
+            record_circuit_success(&latest);
             return latest;
         }
         account = latest;
@@ -271,6 +309,7 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     if rt.is_empty() {
         account["needs_relogin"] = json!(true);
         account["needs_relogin_reason"] = json!("缺少 refresh token，无法刷新，需重新登录");
+        record_circuit_failure(&account, "缺少 refresh token，无法刷新");
         persist_account(&account, "刷新状态");
         return account;
     }
@@ -288,6 +327,7 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
                 .and_then(|v| v.as_str())
                 .unwrap_or("未知错误")
         );
+        record_circuit_failure(&account, &reason);
         match classify_refresh_failure(&resp) {
             RefreshFailure::Auth => {
                 account["needs_relogin"] = json!(true);
@@ -314,6 +354,7 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     let Some(new_at) = new_at else {
         account["needs_relogin"] = json!(true);
         account["needs_relogin_reason"] = json!("刷新响应缺少 accessToken");
+        record_circuit_failure(&account, "刷新响应缺少 accessToken");
         persist_account(&account, "刷新状态");
         return account;
     };
@@ -369,6 +410,7 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
         map.remove("relogin_recheck_at");
     }
     persist_account(&account, "刷新状态");
+    record_circuit_success(&account);
     // Windows 不执行 apiKeyHelper；当前 CLI 账号刷新后同步 settings env。
     // 同步失败不阻断 WorkBuddy 保活；状态接口会根据 settings 与账号库是否
     // 一致显示“待同步”，避免把认证配置错误混入账号数据。
@@ -398,11 +440,18 @@ pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
         .unwrap_or("")
         .is_empty();
     if stale && has_rt {
+        // 自动惰性刷新先看熔断；暂停期内不发请求，把剩余时间交给界面展示。
+        if let Some(remaining) = account_circuit::pause_remaining_ms(&account, now_ms()) {
+            return paused_account(account, remaining);
+        }
         // 自动惰性刷新遵守失败退避；用户手动刷新不受此限制。
         if !refresh_in_backoff(&account, now_ms()) {
             account = refresh_account_token(account).await;
         }
     } else if should_recheck_relogin(&account, now_ms()) {
+        if let Some(remaining) = account_circuit::pause_remaining_ms(&account, now_ms()) {
+            return paused_account(account, remaining);
+        }
         // 凭据仍可用但残留了「需重新登录」标记：做一次冷却受控的续期复核，成功即自愈。
         if let Some(map) = account.as_object_mut() {
             map.insert("relogin_recheck_at".to_string(), json!(now_ms()));
@@ -475,6 +524,14 @@ pub async fn run_keepalive_cycle() -> Value {
         // 已明确判定需重登的账号不再由自动保活反复打 12153；若后续恢复，
         // 由实际资源请求路径的残留标记复核负责自愈。
         if acc.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(remaining) = account_circuit::pause_remaining_ms(&acc, now_ms()) {
+            results.push(json!({
+                "email": crate::modules::account::account_display_name(&acc),
+                "status": "paused",
+                "pausedRemainingMs": remaining,
+            }));
             continue;
         }
         let exp = acc.get("expiresAt").and_then(|v| v.as_i64());

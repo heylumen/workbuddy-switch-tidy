@@ -369,6 +369,38 @@ pub(crate) fn session_row_for_user(
     }))
 }
 
+/// 每个会话所在关联组的「活跃成员数」。
+///
+/// 复制前用它告诉用户「这段对话已经在 N 个账号有副本」——本机实测出现 28 个各含
+/// 13 个成员的组，全是同一段对话被逐个账号复制出来的。提前看见这个数字，
+/// 用户才会改用零拷贝的「关联会话 / 迁移」而不是再造一份。
+///
+/// 关联库缺失或不可用时返回空表：这只是一条提示，不能让它阻断会话列表。
+fn linked_member_counts(paths: &SessionPaths) -> HashMap<String, usize> {
+    let store = match session_link::load_store(paths) {
+        session_link::StoreState::Ready(store) => store,
+        _ => return HashMap::new(),
+    };
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for group in &store.groups {
+        let active: Vec<&str> = group
+            .members
+            .iter()
+            .filter(|member| member.state == session_link::MemberState::Active)
+            .map(|member| member.session_id.as_str())
+            .collect();
+        // 只有 1 个成员的组不算「已在多账号」，不提示。
+        if active.len() < 2 {
+            continue;
+        }
+        let member_count = active.len();
+        for session_id in active {
+            counts.insert(session_id.to_string(), member_count);
+        }
+    }
+    counts
+}
+
 pub(crate) fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str) -> Value {
     let db = paths.workbuddy_db();
     if !db.is_file() {
@@ -402,6 +434,8 @@ pub(crate) fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str) -> Valu
         ))
     });
 
+    // 关联成员数一次算好：2222 个会话逐个查库会明显拖慢列表。
+    let linked_counts = linked_member_counts(paths);
     let mut sessions: Vec<Value> = Vec::new();
     if let Ok(iter) = rows {
         for r in iter.flatten() {
@@ -411,13 +445,24 @@ pub(crate) fn list_sessions_for_user_at(paths: &SessionPaths, uid: &str) -> Valu
             if is_claw_workspace(&cwd) {
                 continue;
             }
+            // 只 stat 一次：hasHistory 与体积累加共用同一次定位结果。
+            let body = find_project_jsonl(paths, &cid);
+            let body_bytes = body
+                .as_ref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map(|meta| meta.len())
+                .unwrap_or(0);
             sessions.push(json!({
                 "id": cid,
                 "title": session_display_title(title, custom_title),
                 "cwd": cwd,
                 "updatedAt": updated_at.unwrap_or(0),
-                "hasHistory": find_project_jsonl(paths, &cid).is_some(),
+                "hasHistory": body.is_some(),
                 "isPlayground": is_playground.unwrap_or(0) != 0,
+                // 界面上要能看见"这一批复制会占多少空间"，否则用户对体积无感。
+                "bodyBytes": body_bytes,
+                // 所在关联组的活跃成员数（<2 或未关联时为 0）：复制前的"已有副本"提示。
+                "linkedMembers": linked_counts.get(&cid).copied().unwrap_or(0),
             }));
         }
     }

@@ -237,20 +237,31 @@ pub fn write_account_to_auth_file(acc: &Value, variant: WbVariant) -> Result<(),
 }
 
 fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String> {
+    // Safe Live Sync：客户端树根不存在时**一个目录都不建**。
+    //
+    // 认证文件实际落在 `<base>/CodeBuddyExtension/Data/Public/auth/<name>.info`。
+    // 其中 `Data/Public/auth/` 是客户端自己懒创建的——所以判据**不能**是"直接父目录存在"，
+    // 那会把「刚装好还没登录过」的正常场景也挡掉（集成测试当场抓到）。
+    // 正确的锚点是 `CodeBuddyExtension` 这一级：它在就说明客户端装过，可以放心补建下层。
+    //
+    // 这里曾无条件 `create_dir_all(parent)`：没装客户端的机器上执行切换会凭空造出
+    // 整条 `CodeBuddyExtension/Data/Public/auth`，把我们的目录结构塞进用户磁盘。
+    if let Some(anchor) = path.ancestors().nth(4) {
+        // 布局异常（层级不够）时不拦：宁可放行也不误伤未知结构。
+        if !anchor.is_dir() {
+            return Err(format!(
+                "未检测到该档位客户端的安装目录（{}），已停止写入以免凭空创建目录；\
+请先安装并启动一次该档位客户端后重试",
+                anchor.display()
+            ));
+        }
+    }
     if let Some(parent) = path.parent() {
+        // 锚点存在：下层目录由客户端懒创建，这里补齐是安全的。
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
     let existing = read_auth_file_at(path).unwrap_or_else(|| json!({}));
-    eprintln!(
-        "[auth] write_account: existing is_object={} allAccounts_len={}",
-        existing.is_object(),
-        existing
-            .get("allAccounts")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0)
-    );
     let all_accounts = existing
         .get("allAccounts")
         .cloned()
@@ -277,7 +288,11 @@ fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String>
         primary != target_uid
     });
     all.push(account_obj.clone());
-    eprintln!("[auth] write_account: merged allAccounts len={}", all.len());
+    // 调试输出必须显式开启：这行曾在台账里记为「已移除」（ac70515）却残留下来，
+    // 每次切号都往 stderr 打一条，UI 与 CLI 的日志都会被它污染。
+    if std::env::var_os("WB_SWITCH_DEBUG").is_some() {
+        eprintln!("[auth] write_account: merged allAccounts len={}", all.len());
+    }
 
     let session = json!({
         "account": &account_obj,
@@ -429,6 +444,32 @@ fn parse_ts(v: Option<&Value>) -> Option<i64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Safe Live Sync：客户端树根不存在时一个目录都不建；已装但未登录过则允许补建下层。
+    ///
+    /// 这两种情形必须区分——集成测试曾因「父目录不存在就拒绝」而失败：
+    /// `Data/Public/auth` 本来就是客户端懒创建的。
+    #[test]
+    fn write_requires_client_tree_but_fills_lazy_subdirs() {
+        let dir = TempAuthDir::new();
+        // 手工搭出真实层级：<root>/CodeBuddyExtension/Data/Public/auth/<file>
+        let client_tree = dir.0.join("CodeBuddyExtension");
+        let auth = client_tree
+            .join("Data/Public/auth")
+            .join(auth_file_path(WbVariant::Cn).file_name().unwrap());
+
+        // 1) 客户端树根不存在 → 拒绝，且不留下任何目录。
+        let error = write_account_to_auth_file_at(&json!({ "account": { "uid": "u-1" } }), &auth)
+            .expect_err("没有客户端树时必须拒绝");
+        assert!(error.contains("安装目录"), "{error}");
+        assert!(!client_tree.exists(), "拒绝时不得创建任何目录");
+
+        // 2) 客户端树根已存在（等价于「装了但还没登录过」）→ 允许补建 Data/Public/auth。
+        std::fs::create_dir_all(&client_tree).unwrap();
+        write_account_to_auth_file_at(&json!({ "account": { "uid": "u-1" } }), &auth)
+            .expect("已安装客户端时补建下层目录是安全的");
+        assert!(auth.is_file(), "认证文件应已写入");
+    }
 
     struct TempAuthDir(PathBuf);
 

@@ -105,9 +105,18 @@ pub fn load_accounts_at(path: &Path) -> Vec<Value> {
 static ACCOUNTS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 fn accounts_write_guard() -> MutexGuard<'static, ()> {
-    ACCOUNTS_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    // 中毒说明此前有线程在持锁时 panic；账号数据本身由「写前备份 + 原子写」保护，
+    // 所以这里取回 guard 并清掉 poison，避免一次 panic 让整个进程的账号写入永久失败。
+    ACCOUNTS_WRITE_LOCK.lock().unwrap_or_else(|poisoned| {
+        let guard = poisoned.into_inner();
+        ACCOUNTS_WRITE_LOCK.clear_poison();
+        crate::modules::error_log::record(
+            "account",
+            "账号写锁曾中毒，已恢复",
+            "上一次持锁期间发生 panic；若账号数据有异常请检查最近的备份",
+        );
+        guard
+    })
 }
 
 pub(crate) fn save_accounts_unlocked(accounts: &[Value]) -> std::io::Result<()> {

@@ -177,6 +177,34 @@ pub fn durable_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// [`durable_write`] 的流式版本：调用方拿到临时文件句柄自行写入，
+/// 成功后统一 `sync_all` → 原子替换 → 持久化父目录。
+///
+/// 用于会话正文这类可能上百 MB 的内容——整份读进内存再写会在大会话上爆内存
+/// （922MB 的会话在旧路径上峰值约 1.8GB）。
+pub fn durable_write_with<F>(path: &Path, write: F) -> std::io::Result<()>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!("{file_name}.tmp-{}", uuid::Uuid::new_v4().simple()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        write(&mut file)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        sync_parent_of(path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// [`durable_write`] 的字符串版本。
 pub fn durable_write_str(path: &Path, content: &str) -> std::io::Result<()> {
     durable_write(path, content.as_bytes())
@@ -791,7 +819,15 @@ pub fn cleanup_after_success(
 ) -> CleanupOutcome {
     let outcome = cleanup_operation(paths, variant, record);
     if let CleanupOutcome::Pending { reason } = &outcome {
-        let _ = record_cleanup_failure(paths, record, reason);
+        // 「记录失败原因」自身也可能失败。吞掉它等于下次维护失去依据，
+        // 而业务结果又不应因此回滚 —— 所以落一条错误日志，保留可追查线索。
+        if let Err(error) = record_cleanup_failure(paths, record, reason) {
+            crate::modules::error_log::record(
+                "session-backup",
+                "记录清理失败原因失败，下次维护可能失去依据",
+                &error,
+            );
+        }
     }
     outcome
 }

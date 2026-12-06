@@ -1,6 +1,6 @@
-// workbuddy-switch postinstall：从「平台包」复制本平台二进制。
+// workbuddy-switch-tidy postinstall：从「平台包」复制本平台二进制。
 //
-// 平台分包（esbuild 模式）：二进制发布在独立 npm 包（workbuddy-switch-<platform>-<arch>），
+// 平台分包（esbuild 模式）：二进制发布在独立 npm 包（workbuddy-switch-tidy-<platform>-<arch>），
 // 主包声明为 optionalDependencies，安装时 npm 自动装好平台包，postinstall 只需复制——
 // 不依赖 GitHub，国内镜像（npmmirror）也能稳定安装。
 //
@@ -17,7 +17,7 @@ const FILE = {
   "linux-arm64": "wb-switch-linux-arm64",
 }[`${process.platform}-${process.arch}`];
 
-const PLATFORM_PKG = `workbuddy-switch-${process.platform}-${process.arch}`;
+const PLATFORM_PKG = `workbuddy-switch-tidy-${process.platform}-${process.arch}`;
 
 if (!FILE) {
   console.warn(
@@ -60,7 +60,7 @@ async function main() {
     return fail(`WB_SWITCH_BINARY 指向的文件不存在: ${local}`);
   }
 
-  // 2) 从平台包复制（node_modules/workbuddy-switch-<platform>-<arch>/bin/<file>）
+  // 2) 从平台包复制（node_modules/workbuddy-switch-tidy-<platform>-<arch>/bin/<file>）
   try {
     const pkgRoot = path.dirname(require.resolve(`${PLATFORM_PKG}/package.json`));
     const src = path.join(pkgRoot, "bin", FILE);

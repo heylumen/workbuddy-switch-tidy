@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::modules::session::{SessionPaths, SyncSelection};
 use crate::modules::session_link::{
-    ContentState, LinkGroup, LinkMember, MemberState, StoreState, SyncVerdict,
+    ContentSnapshot, ContentState, LinkGroup, LinkMember, MemberState, StoreState, SyncVerdict,
 };
 use crate::modules::vscode_session::{
     CopyItem, SessionStoreSpec, CODEBUDDY_IDE_STORE, VSCODE_STORE,
@@ -152,7 +152,9 @@ pub fn list(client: SessionClient, scope: Option<WbVariant>) -> Result<Value, St
                     .iter()
                     .filter(|group| group_is_in_scope(client, scope, group))
                     .map(|group| {
-                        group_payload(client, scope, &paths, group, &accounts, &mut cache, false)
+                        group_payload(
+                            client, scope, &paths, group, &accounts, &mut cache, false, true,
+                        )
                     })
                     .collect::<Vec<_>>()
             };
@@ -183,8 +185,35 @@ pub fn detail(
     let accounts = account::load_accounts_at(&account::accounts_file_in(&paths.store_root));
     let mut cache = HashMap::new();
     Ok(group_payload(
-        client, scope, &paths, group, &accounts, &mut cache, true,
+        client, scope, &paths, group, &accounts, &mut cache, true, true,
     ))
+}
+
+/// 详情快速路径：先返回成员、体积与状态，不扫描正文/矩阵；内容校验由调用方随后触发。
+pub fn detail_fast(
+    client: SessionClient,
+    scope: Option<WbVariant>,
+    group_id: &str,
+) -> Result<Value, String> {
+    client.validate_scope(scope)?;
+    let paths = client.store_paths();
+    let store = match session_link::load_store(&paths) {
+        StoreState::Ready(store) => store,
+        StoreState::Missing => return Err("会话关联组不存在".to_string()),
+        StoreState::Unavailable(reason) => return Err(format!("会话关联组暂不可用：{reason}")),
+    };
+    let group = store
+        .groups
+        .iter()
+        .find(|group| group.id == group_id && group_is_in_scope(client, scope, group))
+        .ok_or_else(|| "会话关联组不存在或不属于当前客户端".to_string())?;
+    let accounts = account::load_accounts_at(&account::accounts_file_in(&paths.store_root));
+    let mut cache = HashMap::new();
+    let mut result = group_payload(
+        client, scope, &paths, group, &accounts, &mut cache, true, false,
+    );
+    result["contentPending"] = json!(true);
+    Ok(result)
 }
 
 /// Preview one exact source/target member pair using the existing per-client preview-token kernel.
@@ -251,11 +280,8 @@ pub fn sync_unify_batch(
         SessionClient::Workbuddy => {
             sync_unify_batch_workbuddy(scope, group_id, source_member_id, targets)
         }
-        SessionClient::VscodeExt => {
-            sync_unify_batch_vscode(scope, group_id, source_member_id, targets, restart)
-        }
-        SessionClient::CodebuddyIde => {
-            Err("仅 WorkBuddy 与 CodeBuddy 插件会话支持整组统一".to_string())
+        SessionClient::VscodeExt | SessionClient::CodebuddyIde => {
+            sync_unify_batch_plugin(client, scope, group_id, source_member_id, targets, restart)
         }
     }
 }
@@ -410,15 +436,23 @@ fn sync_unify_batch_workbuddy(
 
 /// VS Code 插件：全部校验通过后打开编辑器生命周期窗口（`restart=true` 时关闭），
 /// 窗口内跑完全部目标再收尾重开；插件侧没有 WorkBuddy 的 `needsRecovery` 语义。
-fn sync_unify_batch_vscode(
+fn sync_unify_batch_plugin(
+    client: SessionClient,
     scope: Option<WbVariant>,
     group_id: &str,
     source_member_id: &str,
     targets: &[GroupUnifyTarget],
     restart: bool,
 ) -> Result<Value, String> {
-    let client = SessionClient::VscodeExt;
     let prepared = prepare_unify_targets(client, scope, group_id, source_member_id, targets)?;
+    // IDE 没有“关闭/重开”生命周期；必须在任何写入前确认它没运行，否则跑到一半
+    // 用户打开 IDE 会造成部分目标已写、部分目标失败。
+    if client == SessionClient::CodebuddyIde {
+        let variant = scope.ok_or_else(|| "CodeBuddy IDE 缺少档位".to_string())?;
+        if ide_flavor(variant).is_running() {
+            return Err("检测到 CodeBuddy IDE 正在运行，请先完全退出后再统一会话。".to_string());
+        }
+    }
     let target_uids: Vec<&str> = prepared
         .iter()
         .map(|(pair, _)| pair.target.uid.as_str())
@@ -1726,6 +1760,7 @@ fn resolve_group_summary(
     (aggregate_source, aggregate_status, None)
 }
 
+#[allow(clippy::too_many_arguments)] // 客户端/档位/存储/组/账号/缓存/详略/内容校验，都是显式上下文
 fn group_payload(
     client: SessionClient,
     scope: Option<WbVariant>,
@@ -1734,9 +1769,18 @@ fn group_payload(
     accounts: &[Value],
     cache: &mut HashMap<(String, String), Vec<Value>>,
     include_detail: bool,
+    read_content: bool,
 ) -> Value {
     let root = client.data_root();
     let spec = client.store_spec();
+    // WorkBuddy 详情的内容摘要按成员独立、只读，可并行；列表请求保持原串行路径。
+    // 只预取 active 成员，结果按 member_id 回填，输出顺序仍由后面的 sort 决定。
+    let content_overrides = if include_detail && read_content && client == SessionClient::Workbuddy
+    {
+        prefetch_workbuddy_content(group)
+    } else {
+        HashMap::new()
+    };
     let mut views = group
         .members
         .iter()
@@ -1758,7 +1802,8 @@ fn group_payload(
                 group,
                 member,
                 cache,
-                member.state == MemberState::Active,
+                read_content && member.state == MemberState::Active,
+                content_overrides.get(&member.member_id),
             );
             let mut member = member.clone();
             // Correct legacy plugin labels from the account library; region never selects its data root.
@@ -1795,30 +1840,58 @@ fn group_payload(
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let mut matrix: HashMap<(usize, usize), (SyncVerdict, String)> = HashMap::new();
-    for &source_index in &active {
-        for &target_index in &active {
-            if source_index == target_index {
-                continue;
+    // v2 基线需要完整摘要；同一成员会被多对复用，缓存一次，避免 13 成员按 156 次重读。
+    let mut v2_content_cache: HashMap<(String, u32), ContentState> = HashMap::new();
+    if read_content {
+        for &source_index in &active {
+            for &target_index in &active {
+                if source_index == target_index {
+                    continue;
+                }
+                let source = &views[source_index];
+                let target = &views[target_index];
+                let baseline = session_link::load_pair_baseline(
+                    paths,
+                    group,
+                    &source.member.member_id,
+                    &target.member.member_id,
+                );
+                // 内容必须按**基线记录的版本**读取：v2 基线配 v1 内容会永不相等，
+                // 矩阵就会给出错误判定（比不能同步更糟）。
+                let version = baseline.normalization_version();
+                let (source_content, target_content) = if version == session_link::DIGEST_VERSION_V1
+                {
+                    // v1 是预读口径，直接用缓存内容，保持既有性能与结果不变。
+                    (source.content.clone(), target.content.clone())
+                } else {
+                    (
+                        member_content_for_matrix(
+                            paths,
+                            &source.member.session_id,
+                            version,
+                            &mut v2_content_cache,
+                        ),
+                        member_content_for_matrix(
+                            paths,
+                            &target.member.session_id,
+                            version,
+                            &mut v2_content_cache,
+                        ),
+                    )
+                };
+                let decision =
+                    session_link::decide_sync(&source_content, &target_content, &baseline);
+                matrix.insert(
+                    (source_index, target_index),
+                    (decision.verdict, decision.reason),
+                );
             }
-            let source = &views[source_index];
-            let target = &views[target_index];
-            let baseline = session_link::load_pair_baseline(
-                paths,
-                group,
-                &source.member.member_id,
-                &target.member.member_id,
-            );
-            let decision = session_link::decide_sync(&source.content, &target.content, &baseline);
-            matrix.insert(
-                (source_index, target_index),
-                (decision.verdict, decision.reason),
-            );
         }
     }
     let (aggregate_source, aggregate_status) = aggregate_group_state(&mut views, &active, &matrix);
     let (safe_source, summary_status, summary_override) =
         resolve_group_summary(&active, &views, aggregate_source, aggregate_status);
-    let divergence = if active.len() < 2 {
+    let divergence = if !read_content || active.len() < 2 {
         None
     } else {
         common_base_branches(&views, &active)
@@ -2104,6 +2177,91 @@ fn aggregate_group_state(
     (safe_source, summary_status)
 }
 
+/// 详情矩阵用的成员内容：按 (sessionId, 版本) 缓存，且丢掉正文文本，只留摘要。
+fn member_content_for_matrix(
+    paths: &SessionPaths,
+    session_id: &str,
+    version: u32,
+    cache: &mut HashMap<(String, u32), ContentState>,
+) -> ContentState {
+    let key = (session_id.to_string(), version);
+    if let Some(content) = cache.get(&key) {
+        return content.clone();
+    }
+    let content = match session::member_content_state_with_version(paths, session_id, version) {
+        ContentState::Ready(snapshot) => ContentState::Ready(ContentSnapshot {
+            text: String::new(),
+            full_digest: snapshot.full_digest,
+            normalized: snapshot.normalized,
+        }),
+        other => other,
+    };
+    cache.insert(key, content.clone());
+    content
+}
+
+/// 并行预取 WorkBuddy 活跃成员的内容摘要。
+///
+/// 每个成员只读自己的 jsonl，互不依赖；用少量线程即可把详情页从「串行扫 13 份」
+/// 降到「按核数并行」。线程 panic 时对应成员回退到 `member_snapshot` 的串行读取，
+/// 不静默返回错误内容。
+fn prefetch_workbuddy_content(group: &LinkGroup) -> HashMap<String, ContentState> {
+    let active: Vec<(String, WbVariant, String)> = group
+        .members
+        .iter()
+        .filter(|member| member.state == MemberState::Active)
+        .map(|member| {
+            (
+                member.member_id.clone(),
+                session_link::member_variant(group, member),
+                member.session_id.clone(),
+            )
+        })
+        .collect();
+    let workers = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .min(active.len())
+        .min(8);
+    if workers <= 1 {
+        return HashMap::new();
+    }
+    let mut buckets: Vec<Vec<(String, WbVariant, String)>> =
+        (0..workers).map(|_| Vec::new()).collect();
+    for (index, item) in active.into_iter().enumerate() {
+        buckets[index % workers].push(item);
+    }
+    std::thread::scope(|scope| {
+        let handles = buckets
+            .into_iter()
+            .map(|bucket| {
+                scope.spawn(move || {
+                    bucket
+                        .into_iter()
+                        .map(|(member_id, variant, session_id)| {
+                            let paths = SessionPaths::for_variant(variant);
+                            (
+                                member_id,
+                                session::member_content_summary(&paths, &session_id),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut out = HashMap::new();
+        for handle in handles {
+            if let Ok(items) = handle.join() {
+                for (member_id, content) in items {
+                    out.insert(member_id, content);
+                }
+            }
+        }
+        out
+    })
+}
+
+#[allow(clippy::too_many_arguments)] // 参数都是快照读取的显式上下文，拆结构反而更难核对
 fn member_snapshot(
     client: SessionClient,
     root: &Option<PathBuf>,
@@ -2112,6 +2270,7 @@ fn member_snapshot(
     member: &LinkMember,
     cache: &mut HashMap<(String, String), Vec<Value>>,
     read_content: bool,
+    content_override: Option<&ContentState>,
 ) -> MemberSnapshot {
     match client {
         SessionClient::Workbuddy => {
@@ -2139,7 +2298,9 @@ fn member_snapshot(
             // DB 行可能已被软删除，但 jsonl 正文仍在（历史副本/归档）。
             // 只要正文可读就按可读处理，不能仅因 DB 行缺失就误报“内容缺失”。
             let content = if !read_content {
-                ContentState::Unavailable("旧副本不参与内容校验".to_string())
+                ContentState::Unavailable("内容未校验（按需加载）".to_string())
+            } else if let Some(content) = content_override {
+                content.clone()
             } else {
                 // WorkBuddy 详情只需要摘要做判定；正文预览单独读文件尾部。
                 session::member_content_summary(&member_paths, &member.session_id)
@@ -3057,6 +3218,20 @@ mod tests {
         assert_eq!(saved.groups[0].members.len(), 1);
         assert_eq!(saved.revision, 2);
         assert!(session_link::validate_store(&saved).is_ok());
+    }
+
+    #[test]
+    fn unify_batch_accepts_codebuddy_ide_and_rejects_empty_targets() {
+        let error = sync_unify_batch(
+            SessionClient::CodebuddyIde,
+            Some(WbVariant::Cn),
+            "g-1",
+            "m-a",
+            &[],
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("没有需要同步的目标副本"), "{error}");
     }
 
     #[test]

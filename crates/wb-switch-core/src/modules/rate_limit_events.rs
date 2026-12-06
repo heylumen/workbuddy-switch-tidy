@@ -190,7 +190,7 @@ const REQUEST_TIME_FLOOR_MS: i64 = 1_704_067_200_000;
 
 /// 从限额文案里取「该 429 请求自身的时刻」（毫秒）。
 ///
-/// 文案尾部形如 `… 继续使用。 (01a0c3baf1dc7cebb43642413d3ad593/01a0c392-…-…)`：
+/// 文案尾部形如 `… 继续使用。 (<request-id>/<session-id>)`：
 /// requestId 是 32 位十六进制 UUIDv7，前 12 位十六进制 = 毫秒时刻（本机实测与 CLI 日志
 /// `[ModelProvider] Sending request` 相差 ~80ms，见
 /// `.trellis/tasks/09-21-fix-stale-429-attribution/research/2026-09-21-stale-429-replay-evidence.md`）。
