@@ -68,6 +68,19 @@ fn spawn_background_loops(app: tauri::AppHandle) {
         }
     });
     let rotate_app = app.clone();
+    // 登录态快照：桌面端也要跑，否则「加密客户端自动补齐快照」只在 webui 生效。
+    // 每 3 分钟一轮：当前账号没有快照就采集，已有则同步成最新字节（客户端会轮换令牌）。
+    tauri::async_runtime::spawn(async move {
+        loop {
+            if let Err(error) = modules::auth_file::capture_auth_snapshot_if_missing() {
+                eprintln!("[auth] 自动采集快照失败: {error}");
+            }
+            if let Err(error) = modules::auth_file::refresh_current_snapshot() {
+                eprintln!("[auth] 快照保鲜失败: {error}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(180)).await;
+        }
+    });
     tauri::async_runtime::spawn(async move {
         if let Err(error) = modules::config::compact_checkin_logs() {
             eprintln!("[签到] 历史日志整理失败: {error}");
