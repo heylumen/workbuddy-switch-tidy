@@ -9,11 +9,12 @@ use serde_json::{json, Value};
 use tauri::Emitter;
 use wb_switch_core::modules::{
     account, account_memory, account_merge, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide,
-    codebuddy_ide, codebuddy_ide_session, codebuddy_ide_session_sync, credit_usage, credits,
-    delete_propagation, error_log, export_import, jetbrains, limits, notifications, oauth, process,
-    rate_limit_events, rate_limit_hook, refresh, rotate, session, session_groups, session_handoff,
-    session_link, session_recover, storage, storage_ownership, storage_trim, switch, token_stats,
-    travel, update, variant::WbVariant, vscode_ext, vscode_session, vscode_session_sync,
+    codebuddy_ide, codebuddy_ide_session, codebuddy_ide_session_sync, config, credit_usage,
+    credits, delete_propagation, error_log, export_import, jetbrains, limits, notifications, oauth,
+    process, rate_limit_events, rate_limit_hook, refresh, rotate, session, session_groups,
+    session_handoff, session_link, session_recover, storage, storage_ownership, storage_trim,
+    switch, token_stats, travel, update, variant::WbVariant, vscode_ext, vscode_session,
+    vscode_session_sync,
 };
 
 #[derive(Serialize)]
@@ -1919,6 +1920,18 @@ fn resolve_merge_pair(
         return Err("来源与目标是同一个账号".to_string());
     }
     Ok((variant, source_uid, target_uid))
+}
+
+/// 从历史备份回填快照（只写本工具快照目录，不碰客户端文件）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn auth_snapshot_seed(variant: String, execute: bool) -> Result<Value, String> {
+    let parsed = parse_variant_hint(&variant)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = auth_file::seed_snapshots_from_backups(parsed, &config::backup_dir(), execute);
+        serde_json::to_value(&report).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 登录态快照概览：客户端是否加密、当前账号、哪些账号已有快照（只读）。

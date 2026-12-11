@@ -199,6 +199,7 @@ fn routes() -> Router {
             "/api/auth/snapshot-capture",
             post(api_auth_snapshot_capture),
         )
+        .route("/api/auth/snapshot-seed", post(api_auth_snapshot_seed))
         .route("/api/storage/orphan-scan", post(api_storage_orphan_scan))
         .route("/api/storage/orphan-trash", post(api_storage_orphan_trash))
         .route("/api/session/recover-plan", post(api_session_recover_plan))
@@ -1596,6 +1597,20 @@ async fn api_auth_snapshot_status(Json(body): Json<Value>) -> Response {
         serde_json::to_value(auth_file::auth_snapshot_report(variant))
             .unwrap_or_else(|_| json!({})),
     )
+}
+
+/// POST /api/auth/snapshot-seed —— 从历史备份回填快照（只写工具快照目录）。
+async fn api_auth_snapshot_seed(Json(body): Json<Value>) -> Response {
+    let variant = match body.get("variant").and_then(|v| v.as_str()).unwrap_or("cn") {
+        "ai" => WbVariant::Ai,
+        _ => WbVariant::Cn,
+    };
+    let execute = body
+        .get("execute")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let report = auth_file::seed_snapshots_from_backups(variant, &config::backup_dir(), execute);
+    json_ok(serde_json::to_value(&report).unwrap_or_else(|_| json!({})))
 }
 
 /// POST /api/auth/snapshot-capture —— 采集客户端当前登录账号的整份快照。

@@ -168,6 +168,7 @@ const ROUTES: Record<string, Route> = {
   storage_ownership_audit: { method: "POST", path: "/api/storage/ownership-audit" },
   auth_snapshot_status: { method: "POST", path: "/api/auth/snapshot-status" },
   auth_snapshot_capture: { method: "POST", path: "/api/auth/snapshot-capture" },
+  auth_snapshot_seed: { method: "POST", path: "/api/auth/snapshot-seed" },
   storage_orphan_scan: { method: "POST", path: "/api/storage/orphan-scan" },
   storage_orphan_trash: { method: "POST", path: "/api/storage/orphan-trash" },
   session_recover_plan: { method: "POST", path: "/api/session/recover-plan" },
@@ -1636,6 +1637,17 @@ export interface AuthSnapshotInfo {
   isCurrent: boolean;
 }
 
+/** 从历史备份回填的结果（`auth_snapshot_seed`）。 */
+export interface AuthSnapshotSeedReport {
+  variant: string;
+  seeded: number;
+  skippedExisting: number;
+  unusable: number;
+  items: { uid: string; from: string; bytes: number; skipped: boolean; note: string }[];
+  /** 仍然缺快照、只能登录一次的账号。 */
+  missing: string[];
+}
+
 /** 登录态快照总览（`auth_snapshot_status`）。 */
 export interface AuthSnapshotReport {
   variant: string;
@@ -1645,6 +1657,8 @@ export interface AuthSnapshotReport {
   currentNickname: string | null;
   accounts: number;
   accountsWithSnapshot: number;
+  /** 仍缺快照、需要登录一次的账号。 */
+  missing: string[];
   snapshots: AuthSnapshotInfo[];
   advice: string;
 }
@@ -1697,6 +1711,14 @@ export function envCheck(): Promise<EnvCheckReport> {
 /** 登录态快照概览（只读，附带一次保鲜）。 */
 export function authSnapshotStatus(variant: "cn" | "ai"): Promise<AuthSnapshotReport> {
   return call("auth_snapshot_status", { variant });
+}
+
+/** 从历史备份回填快照（只写工具快照目录，不碰客户端文件）。 */
+export function authSnapshotSeed(
+  variant: "cn" | "ai",
+  execute: boolean,
+): Promise<AuthSnapshotSeedReport> {
+  return call("auth_snapshot_seed", { variant, execute });
 }
 
 /** 采集客户端当前登录账号的整份快照（加密客户端切号的前提）。 */

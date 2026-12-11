@@ -2146,6 +2146,26 @@ function AuthSnapshotCard() {
     load(variant);
   }, [variant, load]);
 
+  /** 从历史备份回填：只写本工具快照目录，不碰客户端文件。 */
+  async function seed() {
+    setBusy(true);
+    try {
+      const result = await api.authSnapshotSeed(variant, true);
+      if (result.seeded > 0) {
+        toast.success(`已从历史备份回填 ${result.seeded} 个账号`);
+        load(variant);
+      } else {
+        toast.info("没有可回填的备份", {
+          description: `仍缺 ${result.missing.length} 个账号，只能各登录一次`,
+        });
+      }
+    } catch (e) {
+      toast.error("回填失败", { description: api.asError(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function capture() {
     setBusy(true);
     try {
@@ -2193,6 +2213,9 @@ function AuthSnapshotCard() {
               {busy ? <Loader2 className="animate-spin" /> : null}
               采集当前登录态
             </Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => void seed()}>
+              从历史备份补齐
+            </Button>
           </div>
 
           {error && <p className="mt-2 text-xs text-destructive">{error}</p>}
@@ -2233,6 +2256,12 @@ function AuthSnapshotCard() {
                     );
                   })}
                 </div>
+              )}
+              {report.missing.length > 0 && (
+                <p className="mt-2 break-all text-[11px] text-muted-foreground">
+                  仍需登录一次（{report.missing.length} 个）：
+                  {report.missing.map((uid) => shortUid(uid)).join("、")}
+                </p>
               )}
               <p className="mt-2 text-[11px] text-muted-foreground">{report.advice}</p>
               <p className="mt-1 text-[11px] text-muted-foreground">

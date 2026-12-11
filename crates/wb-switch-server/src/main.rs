@@ -216,6 +216,7 @@ async fn main() {
         "status" => print_status(variant_arg(&args)),
         "capture-auth-snapshot" => capture_auth_snapshot(&args),
         "auth-audit" => auth_audit(&args),
+        "seed-snapshots" => seed_snapshots(&args),
         "repair-links" => repair_links(),
         "audit-duplicates" => audit_duplicates(&args),
         "audit-storage" => audit_storage(&args),
@@ -744,6 +745,59 @@ fn capture_auth_snapshot(args: &[String]) {
             println!("当前没有登录态文件（未登录）；请先在客户端登录一个账号再采集。");
         }
         Err(error) => eprintln!("采集失败：{error}"),
+    }
+}
+
+/// 从历史备份回填快照（默认只预览，`--execute` 才写）。
+///
+/// 加密客户端上「每账号登录一次」是硬约束，但工具历次切号前的备份里就存着
+/// 那些账号的登录态。能用的先回填，把需要人工登录的账号压到最少。
+fn seed_snapshots(args: &[String]) {
+    let variant = variant_arg(args);
+    let execute = args.iter().any(|arg| arg == "--execute");
+    let json = args.iter().any(|arg| arg == "--json");
+    let report = auth_file::seed_snapshots_from_backups(variant, &config::backup_dir(), execute);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+        return;
+    }
+    println!(
+        "历史备份回填（{}）：{} 份可回填，{} 个已有快照跳过，{} 份格式不可用{}",
+        variant.as_str(),
+        report.seeded,
+        report.skipped_existing,
+        report.unusable,
+        if execute {
+            ""
+        } else {
+            "（预览，未写入）"
+        }
+    );
+    for item in report.items.iter().filter(|item| !item.skipped) {
+        println!("  {}…  ← {}", mask_uid(&item.uid), item.note);
+    }
+    if !report.missing.is_empty() {
+        println!();
+        println!(
+            "仍需登录一次的账号（{} 个）：{}",
+            report.missing.len(),
+            report
+                .missing
+                .iter()
+                .map(|uid| mask_uid(uid))
+                .collect::<Vec<_>>()
+                .join("、")
+        );
+    } else {
+        println!();
+        println!("所有账号都已具备快照。");
+    }
+    if !execute && report.seeded > 0 {
+        println!();
+        println!("确认无误后加 --execute 写入：workbuddy-switch seed-snapshots --execute");
     }
 }
 

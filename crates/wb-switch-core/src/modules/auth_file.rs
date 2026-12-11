@@ -4,6 +4,8 @@
 //! `import_from_auth_file`。切换写入（build_account_obj / build_auth_obj /
 //! write_account_to_auth_file）在阶段 2 随 switch.rs 落地。
 
+use std::collections::HashMap;
+
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -345,9 +347,193 @@ pub struct AuthSnapshotReport {
     /// 账号库条目数与该档位已有快照的条目数。
     pub accounts: usize,
     pub accounts_with_snapshot: usize,
+    /// 仍缺快照、需要登录一次的账号（界面直接列出来，别只给个数）。
+    pub missing: Vec<String>,
     pub snapshots: Vec<AuthSnapshotInfo>,
     /// 一句话指引（缺快照时告诉用户下一步做什么）。
     pub advice: String,
+}
+
+/// 从历史备份回填快照时，一个候选来源的结论。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotSeedItem {
+    pub uid: String,
+    /// 来源备份文件。
+    pub from: String,
+    pub bytes: u64,
+    /// 该账号此前是否已有快照（有则跳过，不覆盖更新的那份）。
+    pub skipped: bool,
+    /// 说明（例如「明文格式，5.13 客户端无法识别，已跳过」）。
+    pub note: String,
+}
+
+/// 快照回填报告。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotSeedReport {
+    pub variant: String,
+    /// 实际写入/可写入的快照数。
+    pub seeded: usize,
+    pub skipped_existing: usize,
+    /// 因格式不可用（明文备份、解析失败）被跳过的备份数。
+    pub unusable: usize,
+    pub items: Vec<SnapshotSeedItem>,
+    /// 仍缺快照的账号（这些才需要登录一次）。
+    pub missing: Vec<String>,
+}
+
+/// 用历史备份回填快照：每个账号取**最新的一份可用备份**。
+///
+/// 为什么需要它：加密客户端上「每账号登录一次」是硬约束，但工具在历次切号前
+/// 已经备份过登录态（`~/.wb-switch/backups/`）。能用的就先用起来，把需要人工登录的
+/// 账号压到最少。只写本工具自己的快照目录，**不碰客户端任何文件**。
+pub fn seed_snapshots_from_backups(
+    variant: WbVariant,
+    dir: &Path,
+    execute: bool,
+) -> SnapshotSeedReport {
+    let prefix = match variant {
+        WbVariant::Cn => "workbuddy-desktop.",
+        WbVariant::Ai => "workbuddy-desktop-ai.",
+    };
+    // uid → (mtime, path, bytes)，保留最新一份信封格式的备份。
+    let mut newest: HashMap<String, (u128, PathBuf, u64)> = HashMap::new();
+    let mut unusable = 0usize;
+    let mut unusable_items: Vec<SnapshotSeedItem> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !name.starts_with(prefix) || !name.ends_with(".info") {
+                continue;
+            }
+            let Some(value) = read_auth_file_at(&path) else {
+                unusable += 1;
+                continue;
+            };
+            let uid = value
+                .get("account")
+                .and_then(|account| account.get("uid"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if uid.is_empty() {
+                unusable += 1;
+                continue;
+            }
+            if !auth_value_is_encrypted(&value) {
+                // 明文备份是旧客户端时代的形态；5.13 的登录态是信封，
+                // 直接把明文塞回去等于制造一个客户端读不懂的文件。
+                unusable += 1;
+                unusable_items.push(SnapshotSeedItem {
+                    uid,
+                    from: path.display().to_string(),
+                    bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                    skipped: true,
+                    note: "明文格式备份，5.13+ 无法识别，已跳过".to_string(),
+                });
+                continue;
+            }
+            let mtime = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let better = newest
+                .get(&uid)
+                .map(|(old, _, _)| mtime > *old)
+                .unwrap_or(true);
+            if better {
+                newest.insert(uid, (mtime, path, bytes));
+            }
+        }
+    }
+
+    let mut items: Vec<SnapshotSeedItem> = Vec::new();
+    let mut seeded = 0usize;
+    let mut skipped_existing = 0usize;
+    for (uid, (_, path, bytes)) in &newest {
+        let dest = auth_snapshot_path(variant, uid);
+        if dest.is_file() {
+            skipped_existing += 1;
+            items.push(SnapshotSeedItem {
+                uid: uid.clone(),
+                from: path.display().to_string(),
+                bytes: *bytes,
+                skipped: true,
+                note: "已有快照，保留现有那份（可能更新）".to_string(),
+            });
+            continue;
+        }
+        if execute {
+            if let Some(parent) = dest.parent() {
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    items.push(SnapshotSeedItem {
+                        uid: uid.clone(),
+                        from: path.display().to_string(),
+                        bytes: *bytes,
+                        skipped: true,
+                        note: format!("创建目录失败：{error}"),
+                    });
+                    continue;
+                }
+            }
+            let tmp = dest.with_extension("info.tmp");
+            if let Err(error) = std::fs::copy(path, &tmp).and_then(|_| std::fs::rename(&tmp, &dest))
+            {
+                items.push(SnapshotSeedItem {
+                    uid: uid.clone(),
+                    from: path.display().to_string(),
+                    bytes: *bytes,
+                    skipped: true,
+                    note: format!("写入快照失败：{error}"),
+                });
+                continue;
+            }
+        }
+        seeded += 1;
+        items.push(SnapshotSeedItem {
+            uid: uid.clone(),
+            from: path.display().to_string(),
+            bytes: *bytes,
+            skipped: false,
+            note: if execute {
+                "已回填".to_string()
+            } else {
+                "可回填（预览）".to_string()
+            },
+        });
+    }
+    items.extend(unusable_items);
+
+    // 仍缺快照的账号：账号库里有、但既无现有快照也无可用备份。
+    let snapshot_uids: Vec<String> = list_auth_snapshots(variant)
+        .into_iter()
+        .map(|snap| snap.uid)
+        .chain(newest.keys().cloned())
+        .collect();
+    let missing: Vec<String> = crate::modules::account::load_accounts()
+        .into_iter()
+        .filter(|acc| crate::modules::account::variant_of(acc) == variant)
+        .filter_map(|acc| crate::modules::account::get_str(&acc, "uid"))
+        .filter(|uid| !snapshot_uids.contains(uid))
+        .collect();
+
+    SnapshotSeedReport {
+        variant: variant.as_str().to_string(),
+        seeded,
+        skipped_existing,
+        unusable,
+        items,
+        missing,
+    }
 }
 
 /// 采集/保鲜 + 汇总，一次调用满足界面的全部展示需求。
@@ -385,6 +571,11 @@ pub fn auth_snapshot_report(variant: WbVariant) -> AuthSnapshotReport {
     } else {
         "所有账号都已具备快照，可以一键互切。".to_string()
     };
+    let missing: Vec<String> = accounts
+        .iter()
+        .filter_map(|acc| crate::modules::account::get_str(acc, "uid"))
+        .filter(|uid| !snapshots.iter().any(|snap| &snap.uid == uid))
+        .collect();
     AuthSnapshotReport {
         variant: variant.as_str().to_string(),
         client_encrypted,
@@ -392,6 +583,7 @@ pub fn auth_snapshot_report(variant: WbVariant) -> AuthSnapshotReport {
         current_nickname,
         accounts: accounts.len(),
         accounts_with_snapshot: with_snapshot,
+        missing,
         snapshots,
         advice,
     }

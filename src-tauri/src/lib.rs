@@ -281,6 +281,7 @@ pub fn run() {
             commands::storage_ownership_audit,
             commands::auth_snapshot_status,
             commands::auth_snapshot_capture,
+            commands::auth_snapshot_seed,
             commands::storage_orphan_scan,
             commands::storage_orphan_trash,
             commands::session_recover_plan,
