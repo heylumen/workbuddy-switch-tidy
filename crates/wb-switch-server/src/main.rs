@@ -84,6 +84,18 @@ fn spawn_background_loops() {
         }
     });
 
+    // 快照保鲜：客户端每次续期都会轮换 refresh token 并只写活动文件，
+    // 快照若一直停在登录那一刻，几天后切过去就会提示重新登录。
+    // 抄 WorkBuddyOne 的做法：每 3 分钟把活动登录态同步进当前账号的快照。
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = auth_file::refresh_current_snapshot() {
+                eprintln!("[auth] 快照保鲜失败: {error}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(180)).await;
+        }
+    });
+
     // 限额 hook 信号：轮询 `~/.wb-switch/hook-events.jsonl`，入账后由前端下次拉取可见。
     // webui 没有 Tauri 事件通道，因此不需要推送回调（桌面端见 src-tauri/src/lib.rs）。
     wb_switch_core::modules::rate_limit_events::spawn_watcher(|| {});
@@ -128,12 +140,23 @@ fn mask_uid(uid: &str) -> String {
 }
 
 fn print_status(variant: WbVariant) {
+    // 查看状态时顺手让当前账号的快照跟上续期（客户端轮换令牌后快照会过期）。
+    // 失败不影响状态输出，只提示一句。
+    if let Err(error) = auth_file::refresh_current_snapshot() {
+        eprintln!("[auth] 快照保鲜跳过：{error}");
+    }
     let auth = auth_file::read_auth_file(variant);
     let current = auth.as_ref().map(|a| {
         let acct = a.get("account").cloned().unwrap_or_else(|| json!({}));
+        // 5.13 起 nickname 是加密信封；客户端 skeleton 里有明文昵称，优先用它。
+        let skeleton_name = account::display_value(&acct, "uid")
+            .as_str()
+            .and_then(|uid| auth_file::nickname_from_skeleton(variant, uid));
         json!({
             "uid": account::display_value(&acct, "uid"),
-            "nickname": account::display_value(&acct, "nickname"),
+            "nickname": skeleton_name
+                .map(serde_json::Value::String)
+                .unwrap_or_else(|| account::display_value(&acct, "nickname")),
             "email": account::display_value(&acct, "email"),
         })
     });
@@ -179,6 +202,8 @@ async fn main() {
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("serve");
     match cmd {
         "status" => print_status(variant_arg(&args)),
+        "capture-auth-snapshot" => capture_auth_snapshot(&args),
+        "auth-audit" => auth_audit(&args),
         "repair-links" => repair_links(),
         "audit-duplicates" => audit_duplicates(&args),
         "audit-storage" => audit_storage(&args),
@@ -685,6 +710,127 @@ fn prune_baselines(args: &[String]) {
         }
         Err(error) => eprintln!("基线清理未执行：{error}"),
     }
+}
+
+/// 采集「客户端当前登录账号」的整份快照（加密客户端切号的唯一基础）。
+///
+/// 抄的是同类项目的共同做法：**不解析令牌，整份文件搬**。采集不关闭客户端、
+/// 不改任何客户端文件，只从登录态文件复制一份到 `~/.wb-switch/auth-snapshots/`。
+fn capture_auth_snapshot(args: &[String]) {
+    let variant = variant_arg(args);
+    match auth_file::capture_auth_snapshot(variant) {
+        Ok(Some(path)) => {
+            println!("已采集当前账号快照：{}", path.display());
+            if let Some(uid) = auth_file::current_account_uid(variant) {
+                if let Some(name) = auth_file::nickname_from_skeleton(variant, &uid) {
+                    println!("账号：{}（{}…）", name, mask_uid(&uid));
+                }
+            }
+            println!("换到别的账号后，这份快照就能一键切回。");
+        }
+        Ok(None) => {
+            println!("当前没有登录态文件（未登录）；请先在客户端登录一个账号再采集。");
+        }
+        Err(error) => eprintln!("采集失败：{error}"),
+    }
+}
+
+/// 只读审计：每个账号「有没有快照、快照多旧、客户端是否已加密」。
+///
+/// 快照过期是这类工具最常见的坑：客户端轮换 refresh token 后，旧快照切过去会提示
+/// 重新登录。这里把快照时间摊开，配合「切前自动保鲜」一起用。
+fn auth_audit(args: &[String]) {
+    let variant = variant_arg(args);
+    let json = args.iter().any(|arg| arg == "--json");
+    // 审计前先保鲜，避免把刚过期的快照当可用。
+    if let Err(error) = auth_file::refresh_current_snapshot() {
+        eprintln!("[auth] 快照保鲜跳过：{error}");
+    }
+    let snapshots = auth_file::list_auth_snapshots(variant);
+    let current_uid = auth_file::current_account_uid(variant);
+    let encrypted = auth_file::client_uses_encrypted_auth(variant);
+    let accounts = account::load_accounts();
+    let same_variant: Vec<&serde_json::Value> = accounts
+        .iter()
+        .filter(|acc| account::variant_of(acc) == variant)
+        .collect();
+    let with_snapshot = same_variant
+        .iter()
+        .filter(|acc| {
+            let uid = account::get_str(acc, "uid").unwrap_or_default();
+            snapshots.iter().any(|snap| snap.uid == uid)
+        })
+        .count();
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "variant": variant.as_str(),
+                "clientEncrypted": encrypted,
+                "currentUid": current_uid.map(|uid| mask_uid(&uid)),
+                "accounts": same_variant.len(),
+                "accountsWithSnapshot": with_snapshot,
+                "snapshots": snapshots.iter().map(|snap| json!({
+                    "uid": mask_uid(&snap.uid),
+                    "bytes": snap.bytes,
+                    "modifiedAt": snap.modified_at,
+                    "isCurrent": snap.is_current,
+                })).collect::<Vec<_>>(),
+            }))
+            .unwrap_or_default()
+        );
+        return;
+    }
+
+    println!(
+        "档位：{}（{}）",
+        variant.as_str(),
+        if encrypted {
+            "客户端已加密登录态"
+        } else {
+            "客户端仍为明文登录态"
+        }
+    );
+    println!(
+        "账号：{} 个，其中 {} 个已有快照",
+        same_variant.len(),
+        with_snapshot
+    );
+    if snapshots.is_empty() {
+        println!();
+        println!("还没有任何快照。先在客户端登录一个账号，然后运行：");
+        println!("  workbuddy-switch capture-auth-snapshot");
+        return;
+    }
+    println!();
+    println!(
+        "{:<12} {:>10} {:>16}  状态",
+        "账号(uid)", "体积", "快照时间"
+    );
+    let now = config::now_ms();
+    for snap in &snapshots {
+        let age_days = if snap.modified_at > 0 {
+            (now - snap.modified_at) / 86_400_000
+        } else {
+            0
+        };
+        println!(
+            "{:<12} {:>10} {:>16}  {}{}",
+            mask_uid(&snap.uid),
+            format!("{} B", snap.bytes),
+            config::local_minute(snap.modified_at).unwrap_or_else(|| "—".to_string()),
+            if snap.is_current { "当前账号" } else { "" },
+            // 超过 7 天的快照大概率已被轮换作废，明确标出来。
+            if age_days > 7 {
+                "（超过 7 天，可能已失效）"
+            } else {
+                ""
+            },
+        );
+    }
+    println!();
+    println!("提示：切号前会对当前账号自动保鲜；长期不用的账号切过去若提示重新登录，登录一次再采集即可。");
 }
 
 /// 只读隔离计划：按关联组列出体积与云端覆盖，供人工挑试点（不做任何改动）。

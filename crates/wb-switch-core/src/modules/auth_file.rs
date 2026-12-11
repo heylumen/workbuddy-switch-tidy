@@ -219,6 +219,126 @@ fn snapshot_path_in(dir: &Path, variant: WbVariant, uid: &str) -> PathBuf {
     dir.join(format!("{}-{safe}.info", variant.as_str()))
 }
 
+/// 一条快照的元信息（只读清单，供 `auth-audit` 与界面展示）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthSnapshotInfo {
+    pub uid: String,
+    pub path: String,
+    pub bytes: u64,
+    /// 快照文件的修改时间（毫秒）；太旧说明它已被客户端轮换作废。
+    pub modified_at: i64,
+    /// 是否是客户端此刻正在使用的那份。
+    pub is_current: bool,
+}
+
+/// 列出某档位已有的快照（按修改时间新→旧）。
+pub fn list_auth_snapshots(variant: WbVariant) -> Vec<AuthSnapshotInfo> {
+    let dir = auth_snapshot_dir();
+    let prefix = format!("{}-", variant.as_str());
+    let current_uid = current_account_uid(variant);
+    let mut out: Vec<AuthSnapshotInfo> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !name.starts_with(&prefix) || !name.ends_with(".info") {
+            continue;
+        }
+        let Some(value) = read_auth_file_at(&path) else {
+            continue;
+        };
+        let uid = value
+            .get("account")
+            .and_then(|account| account.get("uid"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if uid.is_empty() {
+            continue;
+        }
+        let meta = std::fs::metadata(&path).ok();
+        out.push(AuthSnapshotInfo {
+            is_current: current_uid.as_deref() == Some(uid.as_str()),
+            uid,
+            path: path.display().to_string(),
+            bytes: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            modified_at: meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0),
+        });
+    }
+    out.sort_by_key(|info| std::cmp::Reverse(info.modified_at));
+    out
+}
+
+/// 让「当前账号」的快照跟上客户端的续期（抄 WorkBuddyOne 的做法）。
+///
+/// 为什么必须有这一步：客户端每次刷新都会轮换 refresh token 并把旧的作废，
+/// 而它只写活动的那份文件。快照若一直是登录那一刻的副本，过几天切过去就是
+/// 「登录态失效，请重新登录」。所以只要当前账号已有快照，就同步成最新字节。
+///
+/// `Ok(true)` 表示更新了；`Ok(false)` 表示无需更新（没快照或内容一致）。
+pub fn refresh_current_snapshot() -> Result<bool, String> {
+    let found = [WbVariant::Cn, WbVariant::Ai]
+        .into_iter()
+        .find_map(|variant| current_account_uid(variant).map(|uid| (variant, uid)));
+    let Some((variant, uid)) = found else {
+        return Ok(false);
+    };
+    let live = variant.auth_file_path();
+    let snapshot = auth_snapshot_path(variant, &uid);
+    refresh_snapshot_at(&live, &snapshot)
+}
+
+/// [`refresh_current_snapshot`] 的可注入版本：单测注入活动文件与快照路径。
+pub(crate) fn refresh_snapshot_at(live: &Path, snapshot: &Path) -> Result<bool, String> {
+    if !snapshot.is_file() || !live.is_file() {
+        return Ok(false);
+    }
+    let live_bytes = std::fs::read(live).map_err(|error| format!("读取登录态失败：{error}"))?;
+    let snap_bytes = std::fs::read(snapshot).map_err(|error| format!("读取快照失败：{error}"))?;
+    if live_bytes == snap_bytes {
+        return Ok(false);
+    }
+    // 与采集同口径的原子写：临时文件 + 改名，避免留下半份快照。
+    let tmp = snapshot.with_extension("info.tmp");
+    std::fs::write(&tmp, &live_bytes).map_err(|error| format!("更新快照失败：{error}"))?;
+    std::fs::rename(&tmp, snapshot).map_err(|error| format!("替换快照失败：{error}"))?;
+    Ok(true)
+}
+
+/// 从客户端 skeleton 读当前账号昵称（明文）。
+///
+/// 5.13 起 `auth.account.nickname` 是加密信封，读出来不可用；而客户端把当前账号的
+/// 昵称明文写在 `<数据根>/storage/skeleton/account-snapshot.json`。仅用于展示。
+pub fn nickname_from_skeleton(variant: WbVariant, uid: &str) -> Option<String> {
+    let path = variant
+        .data_root()
+        .join("storage")
+        .join("skeleton")
+        .join("account-snapshot.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let primary = value.get("primary")?;
+    if primary.get("uid").and_then(Value::as_str) != Some(uid) {
+        return None;
+    }
+    primary
+        .get("nickname")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
 /// 用目标账号的快照覆盖写回当前登录态（客户端必须已关闭）。
 pub fn restore_auth_snapshot(variant: WbVariant, uid: &str) -> Result<(), String> {
     restore_auth_snapshot_at(
@@ -759,6 +879,45 @@ mod tests {
         })));
         assert!(!auth_value_is_encrypted(&json!({"auth": {}})));
         assert!(!auth_value_is_encrypted(&json!({})));
+    }
+
+    /// 快照保鲜：客户端续期后，活动文件与快照必须收敛到同一份字节。
+    ///
+    /// 这条是「快照会过期」的直接对策——没有它，几天后切回旧账号会提示重新登录。
+    #[test]
+    fn snapshot_freshness_follows_live_file() {
+        let dir = TempAuthDir::new();
+        let live = dir.0.join("auth").join("workbuddy-desktop.info");
+        let snapshot = dir.0.join("snapshots").join("cn-uid-a.info");
+        std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        std::fs::write(
+            &live,
+            br#"{"account":{"uid":"uid-a"},"auth":{"accessToken":"old"}}"#,
+        )
+        .unwrap();
+        std::fs::write(&snapshot, std::fs::read(&live).unwrap()).unwrap();
+
+        // 内容一致 → 不写。
+        assert!(!refresh_snapshot_at(&live, &snapshot).unwrap());
+
+        // 客户端续期（活动文件变了）→ 快照跟上。
+        std::fs::write(
+            &live,
+            br#"{"account":{"uid":"uid-a"},"auth":{"accessToken":"new"}}"#,
+        )
+        .unwrap();
+        assert!(refresh_snapshot_at(&live, &snapshot).unwrap());
+        assert_eq!(
+            std::fs::read(&snapshot).unwrap(),
+            std::fs::read(&live).unwrap(),
+            "保鲜后必须逐字节一致"
+        );
+
+        // 没有快照时不凭空创建（用户还没采集，不能偷偷存凭据）。
+        let missing = dir.0.join("snapshots").join("cn-uid-b.info");
+        assert!(!refresh_snapshot_at(&live, &missing).unwrap());
+        assert!(!missing.exists());
     }
 
     /// 没有快照时必须给出可执行的原因，而不是静默写明文。

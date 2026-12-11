@@ -1063,6 +1063,15 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// 毫秒时间戳 → 本地 `YYYY-MM-DD HH:MM`（只用于终端展示）。
+pub fn local_minute(ms: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(ms).map(|dt| {
+        dt.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    })
+}
+
 pub fn utc_iso() -> String {
     // 对照 Python utc_iso：%Y-%m-%dT%H-%M-%S + "Z"
     format!("{}Z", chrono::Utc::now().format("%Y-%m-%dT%H-%M-%S"))
