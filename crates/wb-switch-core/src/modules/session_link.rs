@@ -21,14 +21,23 @@
 //! 目标内容被来源内容完整包含时（目标为来源的严格有序前缀）直接判快进，不依赖配对
 //! 基线——对齐 git fast-forward 的 ancestor 语义，追加同步零覆盖。
 
+mod summary_cache;
+
+pub(crate) use summary_cache::{
+    parse_summary_max_mb, parse_summary_max_records, summary_scan_max_bytes,
+};
+use summary_cache::{
+    summary_cache_key, summary_scan_max_records, AUDIT_SUMMARY_MAX_BYTES, SUMMARY_CACHE,
+    SUMMARY_CACHE_MAX_FILE_BYTES, SUMMARY_CACHE_MAX_RECORDS, SUMMARY_MAX_MB_ENV,
+    SUMMARY_MAX_RECORDS_ENV,
+};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::modules::config::{atomic_write, now_ms};
@@ -339,131 +348,6 @@ pub fn normalize_jsonl_v2(text: &str, own_session_id: &str) -> Result<Normalized
         line_digests,
         total_digest,
     })
-}
-
-/// 正文摘要缓存：列表页反复进入时避免重复整文件解析。
-///
-/// key = (路径, 文件长度, mtime nanos)；只缓存可解析结果的摘要与行摘要，
-/// 不保存正文文本。命中后返回的 text 为空，仅可用于判定/统计，
-/// 需要正文的写入或预览路径必须改用 read_content_snapshot。
-/// 摘要缓存的内存边界：条目数 + 单文件大小/记录数，避免长会话把进程内存撑大。
-const SUMMARY_CACHE_MAX_ENTRIES: usize = 32;
-const SUMMARY_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const SUMMARY_CACHE_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const SUMMARY_CACHE_MAX_RECORDS: usize = 10_000;
-/// 详情页自动校验的默认硬上限：真实数据中存在数百 MB 的副本，逐行扫描会让界面失去响应。
-/// 超过该值只保留尾部预览，并明确显示“文件过大、未自动校验”，不静默假装一致。
-///
-/// 2026-11-22：默认由 32 MiB → 128 MiB → **512 MiB**（实测本地 P99=338MB、50 个会话 >128MB），并允许用环境变量
-/// `WB_SWITCH_SESSION_SUMMARY_MAX_MB`（8–2048）覆盖——超过默认值的会话只会
-/// 「不能参与同步判定」，复制路径不受影响；需要同步超大会话时可临时调高。
-pub(crate) const DEFAULT_SUMMARY_SCAN_MAX_BYTES: u64 = 512 * 1024 * 1024;
-
-const SUMMARY_MAX_MB_ENV: &str = "WB_SWITCH_SESSION_SUMMARY_MAX_MB";
-const SUMMARY_MAX_RECORDS_ENV: &str = "WB_SWITCH_SESSION_SUMMARY_MAX_RECORDS";
-const SUMMARY_MAX_RECORDS_DEFAULT: usize = 300_000;
-const SUMMARY_MAX_RECORDS_FLOOR: usize = 10_000;
-const SUMMARY_MAX_RECORDS_CEIL: usize = 5_000_000;
-/// 审计专用上限：审计是显式触发的「慢但彻底」操作，允许读到 2 GB。
-const AUDIT_SUMMARY_MAX_BYTES: u64 = 2048 * 1024 * 1024;
-
-/// 解析并夹取记录数上限。纯函数，便于单测。
-pub(crate) fn parse_summary_max_records(raw: Option<&str>) -> usize {
-    let Some(text) = raw else {
-        return SUMMARY_MAX_RECORDS_DEFAULT;
-    };
-    let Ok(value) = text.trim().parse::<usize>() else {
-        return SUMMARY_MAX_RECORDS_DEFAULT;
-    };
-    value.clamp(SUMMARY_MAX_RECORDS_FLOOR, SUMMARY_MAX_RECORDS_CEIL)
-}
-
-/// 当前生效的记录数上限（环境变量仅在首次调用时读取）。
-fn summary_scan_max_records() -> usize {
-    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        parse_summary_max_records(std::env::var(SUMMARY_MAX_RECORDS_ENV).ok().as_deref())
-    })
-}
-const SUMMARY_MAX_MB_MIN: u64 = 8;
-const SUMMARY_MAX_MB_MAX: u64 = 2048;
-
-/// 解析并夹取上限（MB → 字节）。纯函数，便于单测；空/非法值回退默认。
-pub(crate) fn parse_summary_max_mb(raw: Option<&str>) -> u64 {
-    let Some(text) = raw else {
-        return DEFAULT_SUMMARY_SCAN_MAX_BYTES;
-    };
-    let Ok(value) = text.trim().parse::<u64>() else {
-        return DEFAULT_SUMMARY_SCAN_MAX_BYTES;
-    };
-    let clamped = value.clamp(SUMMARY_MAX_MB_MIN, SUMMARY_MAX_MB_MAX);
-    clamped * 1024 * 1024
-}
-
-/// 当前生效的扫描上限（环境变量仅在进程启动后首次调用时读取）。
-pub(crate) fn summary_scan_max_bytes() -> u64 {
-    static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| parse_summary_max_mb(std::env::var(SUMMARY_MAX_MB_ENV).ok().as_deref()))
-}
-
-type SummaryKey = (PathBuf, u64, u128, String);
-type SummaryValue = (String, NormalizedContent);
-
-struct SummaryCacheState {
-    entries: std::collections::HashMap<SummaryKey, (SummaryValue, usize)>,
-    order: VecDeque<SummaryKey>,
-    bytes: usize,
-}
-
-impl SummaryCacheState {
-    fn touch(&mut self, key: &SummaryKey) {
-        if let Some(position) = self.order.iter().position(|item| item == key) {
-            self.order.remove(position);
-        }
-        self.order.push_back(key.clone());
-    }
-
-    fn insert(&mut self, key: SummaryKey, value: SummaryValue, size: usize) {
-        if size > SUMMARY_CACHE_MAX_BYTES / 4 {
-            return;
-        }
-        if let Some((_, old_size)) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old_size);
-        }
-        while (self.bytes.saturating_add(size) > SUMMARY_CACHE_MAX_BYTES
-            || self.entries.len() >= SUMMARY_CACHE_MAX_ENTRIES)
-            && !self.order.is_empty()
-        {
-            if let Some(oldest) = self.order.pop_front() {
-                if let Some((_, old_size)) = self.entries.remove(&oldest) {
-                    self.bytes = self.bytes.saturating_sub(old_size);
-                }
-            }
-        }
-        self.bytes = self.bytes.saturating_add(size);
-        self.order.push_back(key.clone());
-        self.entries.insert(key, (value, size));
-    }
-}
-
-type SummaryCache = Mutex<SummaryCacheState>;
-
-static SUMMARY_CACHE: OnceLock<SummaryCache> = OnceLock::new();
-
-fn summary_cache_key(path: &Path, own_session_id: &str) -> Option<SummaryKey> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    Some((
-        path.to_path_buf(),
-        meta.len(),
-        mtime,
-        own_session_id.to_string(),
-    ))
 }
 
 /// 读取只用于判定/统计的正文摘要；命中缓存时不读文件，未命中则读一次并缓存。
@@ -4448,7 +4332,7 @@ mod tests {
 
 #[cfg(test)]
 mod summary_limit_tests {
-    use super::{parse_summary_max_mb, DEFAULT_SUMMARY_SCAN_MAX_BYTES};
+    use super::summary_cache::{parse_summary_max_mb, DEFAULT_SUMMARY_SCAN_MAX_BYTES};
 
     #[test]
     fn default_when_missing_or_invalid() {
@@ -4473,7 +4357,7 @@ mod summary_limit_tests {
 
 #[cfg(test)]
 mod summary_records_limit_tests {
-    use super::{parse_summary_max_records, SUMMARY_MAX_RECORDS_DEFAULT};
+    use super::summary_cache::{parse_summary_max_records, SUMMARY_MAX_RECORDS_DEFAULT};
 
     #[test]
     fn records_clamp_and_default() {
