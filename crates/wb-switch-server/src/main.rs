@@ -173,7 +173,15 @@ fn print_status(variant: WbVariant) {
                 .get("nickname")
                 .and_then(|v| v.as_str())
                 .filter(|v| !v.trim().is_empty())
-                .map(mask_label)
+                // 客户端 skeleton 里的昵称自带脱敏（如 `192****1033`），再套一层
+                // 就变成 `1**********`，看起来像读错了账号。已经带 `*` 的原样输出。
+                .map(|v| {
+                    if v.contains('*') {
+                        v.to_string()
+                    } else {
+                        mask_label(v)
+                    }
+                })
                 .or_else(|| {
                     // 没有昵称时用 uid 前缀，绝不回退到邮箱：终端输出常被贴进 issue。
                     c.get("uid")
