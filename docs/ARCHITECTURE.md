@@ -265,6 +265,35 @@ CLI 的 `audit-ownership` 与存储页都直接展示五档计数。
 本次写入值；`restore-delete-propagation` 只在当前值仍等于该写入值时恢复。只改行状态，
 不删 JSONL、不改 edge mapping，且受 `sync_delete_config.json` 开关约束。
 
+## 3.12 登录态加密与快照切号（2026-12-11，客户端 5.13+）
+
+**客户端改了什么**：认证文件从
+`%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`
+迁到 `<数据根>/auth/workbuddy-desktop.info`（bundle 里 `resolveAuthStorageDirectory(e){join(e,"auth")}`
+与 `resolveLegacyAuthStorageDirectory` 并存），令牌字段变成
+`{"$wbEncrypted":1,"envelope":…}`（AES-GCM 信封，密钥由 `keyblob` / 系统保护）。
+迁移会留下 `<file>.migrated` 标记（内含 `appVersion`）。
+
+**为什么不偷懒按令牌写**：本地无法重建信封。把明文令牌写进加密文件，等于让客户端读到一个
+它不认识的格式——既切不动，又会破坏当前登录态。因此 `write_account_to_auth_file_at` 在检测到
+信封时**失败关闭**，由上层改走快照。
+
+**两套路径**：
+- `auth_file_path_modern()`：`<数据根>/auth/<name>`（5.13+）；
+- `auth_file_path_legacy()`：`CodeBuddyExtension/Data/Public/auth/<name>`（旧版）；
+- 读：新文件在→新，否则旧；写：新目录存在或 `.migrated` 在→只写新。
+- Safe Live Sync 锚点：两种布局父目录都叫 `auth`，**只能**用「路径里有没有 `CodeBuddyExtension`」区分。
+
+**快照切号**（`auth-snapshots/<variant>-<uid>.info`，字节级复制整份客户端文件）：
+1. 关客户端 → 2. 采集当前账号快照 → 3. 目标快照覆盖写回 → 4. 回读 `account.uid` 校验。
+快照会**过期**：客户端续期会轮换 refresh token 且只写活动文件，所以后台每 3 分钟把活动文件
+同步进当前账号快照；`status` / `auth-audit` 触发时也会保鲜。首次补齐用
+`capture-auth-snapshot` 或 `seed-snapshots`（从 `~/.wb-switch/backups/` 里挑最新信封备份回填，
+明文备份一律跳过）。
+
+**边界**：本工具不解密、不逆向信封；`$wbEncrypted` 存在时保活/签到/积分统计一律停用并说明原因
+（继续用旧明文令牌请求只会刷 401 并抬高风控特征）。
+
 ## 4. 安全边界
 
 | 边界 | 措施 |

@@ -156,19 +156,21 @@ wb-switch restore-quarantine --dir <隔离目录>
 > **隔离只适用于「确认不再需要读」的会话，不能当作省空间手段。**
 
 5.13+ 客户端把登录态迁到 `<数据根>/auth/` 并加密（`$wbEncrypted`），因此切换改用
-**整份快照**；对应两条命令：
+**整份快照**；对应如下命令：
 
 ```bash
 wb-switch capture-auth-snapshot   # 把客户端当前登录态整份存成该账号快照（切号的前提）
 wb-switch auth-audit [--json]     # 只读：哪些账号有快照、快照多旧、客户端是否已加密
+wb-switch seed-snapshots [--execute]  # 从 ~/.wb-switch/backups 回填快照（默认只预览）
+wb-switch status                  # 顺手做一次快照保鲜，并显示客户端真实昵称
 ```
 
 快照存于 `~/.wb-switch/auth-snapshots/`；服务端每 3 分钟①发现「当前账号没有快照」就自动采集、
 ②已有快照则同步最新字节（客户端轮换 refresh token 后旧快照会失效）。因此「补齐账号」不需要
 记命令：在客户端依次登录各账号即可。加密客户端上保活/签到等按 token 工作的功能会自动停用，
 界面提示「客户端已加密登录态」。设置页 → 「登录态快照」提供同样的采集按钮与快照清单
-（`POST /api/auth/snapshot-status` / `snapshot-capture`；Tauri `auth_snapshot_status` /
-`auth_snapshot_capture`）。
+（`POST /api/auth/snapshot-status` / `snapshot-capture` / `snapshot-seed`；
+Tauri `auth_snapshot_status` / `auth_snapshot_capture` / `auth_snapshot_seed`）。
 
 另有一条**会写入**的命令（其余四个只读）：
 
