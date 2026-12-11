@@ -315,6 +315,88 @@ pub(crate) fn refresh_snapshot_at(live: &Path, snapshot: &Path) -> Result<bool, 
     Ok(true)
 }
 
+/// 当前账号还没有快照时自动采集一次。
+///
+/// 「补齐十几个账号的快照」不可能要求用户记命令：只要他在客户端里正常登录，
+/// 后台循环发现「这个 uid 没有快照」就顺手存一份。已有快照时走
+/// [`refresh_current_snapshot`] 保鲜，两者合起来快照始终可用。
+pub fn capture_auth_snapshot_if_missing() -> Result<bool, String> {
+    let found = [WbVariant::Cn, WbVariant::Ai]
+        .into_iter()
+        .find_map(|variant| current_account_uid(variant).map(|uid| (variant, uid)));
+    let Some((variant, uid)) = found else {
+        return Ok(false);
+    };
+    if auth_snapshot_path(variant, &uid).is_file() {
+        return Ok(false);
+    }
+    Ok(capture_auth_snapshot(variant)?.is_some())
+}
+
+/// 快照总览：给界面用的一份完整状态（客户端是否加密、当前账号、哪些有快照）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthSnapshotReport {
+    pub variant: String,
+    /// 客户端是否已启用加密登录态（决定切号走快照还是按令牌写）。
+    pub client_encrypted: bool,
+    pub current_uid: Option<String>,
+    pub current_nickname: Option<String>,
+    /// 账号库条目数与该档位已有快照的条目数。
+    pub accounts: usize,
+    pub accounts_with_snapshot: usize,
+    pub snapshots: Vec<AuthSnapshotInfo>,
+    /// 一句话指引（缺快照时告诉用户下一步做什么）。
+    pub advice: String,
+}
+
+/// 采集/保鲜 + 汇总，一次调用满足界面的全部展示需求。
+pub fn auth_snapshot_report(variant: WbVariant) -> AuthSnapshotReport {
+    // 先保鲜再汇总，避免刚续期的账号被显示成「快照过期」。
+    if let Err(error) = refresh_current_snapshot() {
+        eprintln!("[auth] 快照保鲜跳过：{error}");
+    }
+    let current_uid = current_account_uid(variant);
+    let client_encrypted = client_uses_encrypted_auth(variant);
+    let snapshots = list_auth_snapshots(variant);
+    let accounts: Vec<serde_json::Value> = crate::modules::account::load_accounts()
+        .into_iter()
+        .filter(|acc| crate::modules::account::variant_of(acc) == variant)
+        .collect();
+    let with_snapshot = accounts
+        .iter()
+        .filter(|acc| {
+            let uid = crate::modules::account::get_str(acc, "uid").unwrap_or_default();
+            snapshots.iter().any(|snap| snap.uid == uid)
+        })
+        .count();
+    let current_nickname = current_uid
+        .as_deref()
+        .and_then(|uid| nickname_from_skeleton(variant, uid));
+    let advice = if !client_encrypted {
+        "当前客户端仍用明文登录态：切号按令牌改写即可，快照只是备份。".to_string()
+    } else if snapshots.is_empty() {
+        "客户端已加密登录态：先在客户端登录一个账号，本工具会自动采集快照。".to_string()
+    } else if with_snapshot < accounts.len() {
+        format!(
+            "还有 {} 个账号没有快照：在客户端依次登录它们，工具会自动采集；之后即可一键互切。",
+            accounts.len() - with_snapshot
+        )
+    } else {
+        "所有账号都已具备快照，可以一键互切。".to_string()
+    };
+    AuthSnapshotReport {
+        variant: variant.as_str().to_string(),
+        client_encrypted,
+        current_uid,
+        current_nickname,
+        accounts: accounts.len(),
+        accounts_with_snapshot: with_snapshot,
+        snapshots,
+        advice,
+    }
+}
+
 /// 从客户端 skeleton 读当前账号昵称（明文）。
 ///
 /// 5.13 起 `auth.account.nickname` 是加密信封，读出来不可用；而客户端把当前账号的

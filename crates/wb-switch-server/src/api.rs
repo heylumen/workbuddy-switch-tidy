@@ -194,6 +194,11 @@ fn routes() -> Router {
             "/api/storage/ownership-audit",
             post(api_storage_ownership_audit),
         )
+        .route("/api/auth/snapshot-status", post(api_auth_snapshot_status))
+        .route(
+            "/api/auth/snapshot-capture",
+            post(api_auth_snapshot_capture),
+        )
         .route("/api/storage/orphan-scan", post(api_storage_orphan_scan))
         .route("/api/storage/orphan-trash", post(api_storage_orphan_trash))
         .route("/api/session/recover-plan", post(api_session_recover_plan))
@@ -1579,6 +1584,35 @@ async fn api_storage_scan(Json(body): Json<Value>) -> Response {
         _ => WbVariant::Cn,
     };
     json_ok(storage::scan_storage(variant))
+}
+
+/// POST /api/auth/snapshot-status —— 登录态快照概览（只读，附带一次保鲜）。
+async fn api_auth_snapshot_status(Json(body): Json<Value>) -> Response {
+    let variant = match body.get("variant").and_then(|v| v.as_str()).unwrap_or("cn") {
+        "ai" => WbVariant::Ai,
+        _ => WbVariant::Cn,
+    };
+    json_ok(
+        serde_json::to_value(auth_file::auth_snapshot_report(variant))
+            .unwrap_or_else(|_| json!({})),
+    )
+}
+
+/// POST /api/auth/snapshot-capture —— 采集客户端当前登录账号的整份快照。
+async fn api_auth_snapshot_capture(Json(body): Json<Value>) -> Response {
+    let variant = match body.get("variant").and_then(|v| v.as_str()).unwrap_or("cn") {
+        "ai" => WbVariant::Ai,
+        _ => WbVariant::Cn,
+    };
+    match auth_file::capture_auth_snapshot(variant) {
+        Ok(Some(path)) => json_ok(json!({
+            "captured": true,
+            "path": path.display().to_string(),
+            "uid": auth_file::current_account_uid(variant),
+        })),
+        Ok(None) => json_ok(json!({ "captured": false, "reason": "当前没有登录态文件（未登录）" })),
+        Err(reason) => json_err(reason, StatusCode::BAD_REQUEST),
+    }
 }
 
 /// POST /api/storage/ownership-audit —— 归属体检：多少正文云端还有、多少只在本地。

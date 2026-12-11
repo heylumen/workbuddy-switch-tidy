@@ -166,6 +166,8 @@ const ROUTES: Record<string, Route> = {
   env_check: { method: "GET", path: "/api/env-check" },
   storage_scan: { method: "POST", path: "/api/storage/scan" },
   storage_ownership_audit: { method: "POST", path: "/api/storage/ownership-audit" },
+  auth_snapshot_status: { method: "POST", path: "/api/auth/snapshot-status" },
+  auth_snapshot_capture: { method: "POST", path: "/api/auth/snapshot-capture" },
   storage_orphan_scan: { method: "POST", path: "/api/storage/orphan-scan" },
   storage_orphan_trash: { method: "POST", path: "/api/storage/orphan-trash" },
   session_recover_plan: { method: "POST", path: "/api/session/recover-plan" },
@@ -1624,6 +1626,29 @@ export interface LocalOnlySample {
  * 判据来自客户端自己的数据：正文文件 + `edge-sync-mapping*.db` 的登记行；
  * 有映射只代表「云端有这个会话」，不代表内容已完整上传。
  */
+/** 一条登录态快照：加密客户端切号的基本单位。 */
+export interface AuthSnapshotInfo {
+  uid: string;
+  path: string;
+  bytes: number;
+  /** 快照文件修改时间（毫秒）；太旧说明已被客户端轮换作废。 */
+  modifiedAt: number;
+  isCurrent: boolean;
+}
+
+/** 登录态快照总览（`auth_snapshot_status`）。 */
+export interface AuthSnapshotReport {
+  variant: string;
+  /** 客户端是否已启用加密登录态（5.13+）：决定切号走快照还是按令牌写。 */
+  clientEncrypted: boolean;
+  currentUid: string | null;
+  currentNickname: string | null;
+  accounts: number;
+  accountsWithSnapshot: number;
+  snapshots: AuthSnapshotInfo[];
+  advice: string;
+}
+
 export interface StorageOwnershipReport {
   variant: string;
   scannedFiles: number;
@@ -1667,6 +1692,18 @@ export interface EnvCheckReport {
 /** 只读环境变量体检：上限被夹取/回落时能看见原因。 */
 export function envCheck(): Promise<EnvCheckReport> {
   return call("env_check");
+}
+
+/** 登录态快照概览（只读，附带一次保鲜）。 */
+export function authSnapshotStatus(variant: "cn" | "ai"): Promise<AuthSnapshotReport> {
+  return call("auth_snapshot_status", { variant });
+}
+
+/** 采集客户端当前登录账号的整份快照（加密客户端切号的前提）。 */
+export function authSnapshotCapture(
+  variant: "cn" | "ai",
+): Promise<{ captured: boolean; path?: string | null; uid?: string | null }> {
+  return call("auth_snapshot_capture", { variant });
 }
 
 /** 只读归属体检：不修改、不删除任何文件。 */

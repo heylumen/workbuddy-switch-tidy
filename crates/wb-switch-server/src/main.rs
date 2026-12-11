@@ -89,6 +89,10 @@ fn spawn_background_loops() {
     // 抄 WorkBuddyOne 的做法：每 3 分钟把活动登录态同步进当前账号的快照。
     tokio::spawn(async move {
         loop {
+            // 新账号登录后自动采集一次（否则用户得记命令），已有快照则保鲜。
+            if let Err(error) = auth_file::capture_auth_snapshot_if_missing() {
+                eprintln!("[auth] 自动采集快照失败: {error}");
+            }
             if let Err(error) = auth_file::refresh_current_snapshot() {
                 eprintln!("[auth] 快照保鲜失败: {error}");
             }
@@ -792,6 +796,11 @@ fn auth_audit(args: &[String]) {
             "客户端仍为明文登录态"
         }
     );
+    if let Some(uid) = current_uid.as_deref() {
+        let name = auth_file::nickname_from_skeleton(variant, uid)
+            .unwrap_or_else(|| format!("{}…", mask_uid(uid)));
+        println!("当前账号：{name}");
+    }
     println!(
         "账号：{} 个，其中 {} 个已有快照",
         same_variant.len(),
@@ -830,6 +839,7 @@ fn auth_audit(args: &[String]) {
         );
     }
     println!();
+    println!("{}", auth_file::auth_snapshot_report(variant).advice);
     println!("提示：切号前会对当前账号自动保鲜；长期不用的账号切过去若提示重新登录，登录一次再采集即可。");
 }
 

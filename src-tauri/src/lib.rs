@@ -266,6 +266,8 @@ pub fn run() {
             commands::env_check,
             commands::storage_scan,
             commands::storage_ownership_audit,
+            commands::auth_snapshot_status,
+            commands::auth_snapshot_capture,
             commands::storage_orphan_scan,
             commands::storage_orphan_trash,
             commands::session_recover_plan,

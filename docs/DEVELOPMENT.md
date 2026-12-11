@@ -163,9 +163,12 @@ wb-switch capture-auth-snapshot   # 把客户端当前登录态整份存成该�
 wb-switch auth-audit [--json]     # 只读：哪些账号有快照、快照多旧、客户端是否已加密
 ```
 
-快照存于 `~/.wb-switch/auth-snapshots/`；服务端每 3 分钟把活动登录态同步进「当前账号」的
-快照（客户端轮换 refresh token 后，旧快照会失效）。加密客户端上保活/签到等按 token 工作的
-功能会自动停用，界面提示「客户端已加密登录态」。
+快照存于 `~/.wb-switch/auth-snapshots/`；服务端每 3 分钟①发现「当前账号没有快照」就自动采集、
+②已有快照则同步最新字节（客户端轮换 refresh token 后旧快照会失效）。因此「补齐账号」不需要
+记命令：在客户端依次登录各账号即可。加密客户端上保活/签到等按 token 工作的功能会自动停用，
+界面提示「客户端已加密登录态」。设置页 → 「登录态快照」提供同样的采集按钮与快照清单
+（`POST /api/auth/snapshot-status` / `snapshot-capture`；Tauri `auth_snapshot_status` /
+`auth_snapshot_capture`）。
 
 另有一条**会写入**的命令（其余四个只读）：
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import {
   ArrowUpCircle,
   ChevronDown,
@@ -2119,6 +2119,134 @@ function StorageCard() {
 }
 
 /**
+ * 登录态快照（5.13+ 加密客户端的切号基础）。
+ *
+ * 为什么要在界面上做：加密后无法按令牌改写，切号只能「整份快照还原」；
+ * 而快照必须由用户在客户端登录各账号时逐个产生，光靠命令行的 README 没人记得住。
+ * 这里把「当前账号 / 已有快照 / 快照多旧」摊开，并提供一键采集。
+ */
+function AuthSnapshotCard() {
+  const [variant, setVariant] = useState<"cn" | "ai">("cn");
+  const [report, setReport] = useState<api.AuthSnapshotReport | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(
+    (target: "cn" | "ai") => {
+      setError("");
+      api
+        .authSnapshotStatus(target)
+        .then(setReport)
+        .catch((e) => setError(api.asError(e)));
+    },
+    [],
+  );
+
+  useEffect(() => {
+    load(variant);
+  }, [variant, load]);
+
+  async function capture() {
+    setBusy(true);
+    try {
+      const result = await api.authSnapshotCapture(variant);
+      if (result.captured) {
+        toast.success("已采集当前账号快照");
+        load(variant);
+      } else {
+        toast.info("当前没有登录态", { description: "请先在客户端登录一个账号再采集" });
+      }
+    } catch (e) {
+      toast.error("采集失败", { description: api.asError(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const shortUid = (uid: string) => (uid.length > 8 ? `${uid.slice(0, 8)}…` : uid);
+  const dayAgo = 7 * 24 * 60 * 60 * 1000;
+
+  return (
+    <SettingsGroup id="settings-auth-snapshot" title="登录态快照">
+      <CardContent className="space-y-3 p-0">
+        <div className="px-4 py-3 sm:px-5">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant={variant === "cn" ? "default" : "outline"} className="cursor-pointer" onClick={() => setVariant("cn")}>
+              国内版
+            </Badge>
+            <Badge variant={variant === "ai" ? "default" : "outline"} className="cursor-pointer" onClick={() => setVariant("ai")}>
+              国际版
+            </Badge>
+            {report && (
+              <Badge
+                variant="outline"
+                className={
+                  report.clientEncrypted
+                    ? "border-amber-500/40 text-amber-700 dark:text-amber-400"
+                    : "border-border text-muted-foreground"
+                }
+              >
+                {report.clientEncrypted ? "客户端已加密登录态" : "客户端明文登录态"}
+              </Badge>
+            )}
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void capture()}>
+              {busy ? <Loader2 className="animate-spin" /> : null}
+              采集当前登录态
+            </Button>
+          </div>
+
+          {error && <p className="mt-2 text-xs text-destructive">{error}</p>}
+          {!report && !error && <p className="mt-2 text-xs text-muted-foreground">正在读取…</p>}
+
+          {report && (
+            <>
+              <p className="mt-2 text-xs">
+                当前账号：
+                <span className="font-medium">
+                  {report.currentNickname ?? (report.currentUid ? shortUid(report.currentUid) : "未登录")}
+                </span>
+                <span className="ml-3 text-muted-foreground">
+                  已采集 {report.accountsWithSnapshot}/{report.accounts} 个账号
+                </span>
+              </p>
+              {report.snapshots.length > 0 && (
+                <div className="mt-2 space-y-1">
+                  {report.snapshots.map((snap) => {
+                    const stale = snap.modifiedAt > 0 && Date.now() - snap.modifiedAt > dayAgo;
+                    return (
+                      <div key={snap.path} className="flex flex-wrap items-center gap-2 rounded-md border px-2 py-1">
+                        <span className="font-mono text-[11px]">{shortUid(snap.uid)}</span>
+                        {snap.isCurrent && (
+                          <Badge variant="outline" className="border-emerald-500/40 text-emerald-700 dark:text-emerald-400">
+                            当前
+                          </Badge>
+                        )}
+                        {stale && (
+                          <Badge variant="outline" className="border-amber-500/40 text-amber-700 dark:text-amber-400">
+                            超 7 天可能失效
+                          </Badge>
+                        )}
+                        <span className="tabular-nums text-[11px] text-muted-foreground">
+                          {snap.modifiedAt > 0 ? new Date(snap.modifiedAt).toLocaleString() : "—"}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <p className="mt-2 text-[11px] text-muted-foreground">{report.advice}</p>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                加密客户端上无法读取令牌，自动保活/签到会停用；快照只含客户端自己的加密登录态，本工具不解密。
+              </p>
+            </>
+          )}
+        </div>
+      </CardContent>
+    </SettingsGroup>
+  );
+}
+
+/**
  * 当前生效上限：把「我设的环境变量为什么没生效」摆到界面上。
  *
  * 六个数值上限的非法值一律静默回落默认，调错时没有任何反馈；这里只读展示
@@ -2222,6 +2350,7 @@ export default function SettingsPage() {
         <NotificationHistoryCard />
         <SyncDeleteCard />
         <StorageCard />
+        <AuthSnapshotCard />
         <LimitsCard />
         <ErrorLogCard />
         {api.isWebui() && !api.isDemoMode() ? null : <UpdateCard />}

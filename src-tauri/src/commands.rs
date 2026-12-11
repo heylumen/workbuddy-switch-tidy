@@ -1921,6 +1921,34 @@ fn resolve_merge_pair(
     Ok((variant, source_uid, target_uid))
 }
 
+/// 登录态快照概览：客户端是否加密、当前账号、哪些账号已有快照（只读）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn auth_snapshot_status(variant: String) -> Result<Value, String> {
+    let parsed = parse_variant_hint(&variant)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        serde_json::to_value(auth_file::auth_snapshot_report(parsed))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 采集客户端当前登录账号的整份快照（切号前提；不解密、不改客户端文件）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn auth_snapshot_capture(variant: String) -> Result<Value, String> {
+    let parsed = parse_variant_hint(&variant)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = auth_file::capture_auth_snapshot(parsed)?;
+        Ok(json!({
+            "captured": path.is_some(),
+            "path": path.map(|p| p.display().to_string()),
+            "uid": auth_file::current_account_uid(parsed),
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// 归属体检：多少会话正文云端还有、多少只在本地（只读，不改任何文件）。
 #[tauri::command(rename_all = "camelCase")]
 pub async fn storage_ownership_audit(variant: String) -> Result<Value, String> {
