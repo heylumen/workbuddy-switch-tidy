@@ -266,6 +266,17 @@ pub async fn refresh_account_token_forced(account: Value) -> Value {
 }
 
 async fn refresh_account_token_inner(mut account: Value) -> Value {
+    // 5.13+ 客户端把令牌加密存储（`$wbEncrypted`）：本地账号库里的明文 refresh token
+    // 早已被客户端轮换作废，继续请求只会刷 401（code 12153）并抬高风控特征。
+    // 这里直接短路，明确告诉界面「刷新已停用」，而不是伪装成「登录过期」。
+    let variant = crate::modules::account::variant_of(&account);
+    if crate::modules::auth_file::client_uses_encrypted_auth(variant) {
+        account["refresh_skipped"] = json!(true);
+        account["refresh_skipped_reason"] = json!(
+            "客户端已启用加密登录态：本地无法重建令牌，保活/刷新已停用（请在客户端内保持登录）"
+        );
+        return account;
+    }
     // 跨进程认证锁：与 switch_account 的快照/导出互斥，避免切换写回刷新前的旧令牌。
     let _auth_guard =
         match crate::modules::auth_transaction::wait_auth(std::time::Duration::from_secs(30)).await

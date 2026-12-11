@@ -325,9 +325,15 @@ pub fn switch_account(
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
     // 档位以账号自身为准：签名里的参数无法表达「用 A 档位操作 B 档位账号」。
     let variant = account::variant_of(&acc);
-    // 目标账号登录态预检：过期且无法刷新时直接拒绝，不进入关客户端流程。
-    if let Some(note) = precheck_target_account(&acc)? {
-        progress(&note);
+    // 5.13+ 的登录态是加密信封：本地令牌无法重建，只能整份快照还原。
+    // 这类客户端上「目标账号令牌过期」不再是阻断条件（快照里的凭据由客户端自己维护），
+    // 因此跳过预检，否则会把本可以切换的账号误判成「已过期」。
+    let encrypted_auth = auth_file::client_uses_encrypted_auth(variant);
+    if !encrypted_auth {
+        // 目标账号登录态预检：过期且无法刷新时直接拒绝，不进入关客户端流程。
+        if let Some(note) = precheck_target_account(&acc)? {
+            progress(&note);
+        }
     }
     let backup = auth_file::backup_auth_file(variant)?;
 
@@ -492,7 +498,23 @@ pub fn switch_account(
         sync_report = sync;
     }
     progress("正在写入认证文件…");
-    auth_file::write_account_to_auth_file(&acc, variant)?;
+    if encrypted_auth {
+        // 加密客户端只有一条路：客户端已关闭 → 采集当前账号快照 → 用目标快照整份覆盖。
+        if !restart {
+            return Err(
+                "该客户端的登录态已加密，切换必须关闭客户端后再整份还原；请勾选「切换时重启客户端」"
+                    .to_string(),
+            );
+        }
+        // 此时客户端已关闭，文件处于最终状态：先采当前账号，切回去才不会丢这份凭据。
+        if let Err(error) = auth_file::capture_auth_snapshot(variant) {
+            return Err(format!("{error}；已暂停切换以免丢失当前账号的登录态"));
+        }
+        let target_uid = account::get_str(&acc, "uid").unwrap_or_default();
+        auth_file::restore_auth_snapshot(variant, &target_uid)?;
+    } else {
+        auth_file::write_account_to_auth_file(&acc, variant)?;
+    }
     account::touch_last_used(account_id);
     // Launch may take time and the new client may immediately request a refresh.
     drop(auth_guard);

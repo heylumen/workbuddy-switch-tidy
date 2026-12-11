@@ -219,8 +219,31 @@ impl WbVariant {
     // -----------------------------------------------------------------------
     // 本地
     // -----------------------------------------------------------------------
-    /// 官方登录态文件路径（两档位同目录、不同文件）。
+    /// 官方登录态文件路径（**解析后**的读写位置）。
+    ///
+    /// 5.13 起客户端把登录态从 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth`
+    /// 迁到 `<数据根>/auth`（`.migrated` 标记 + `$wbEncrypted` 加密信封）。
+    /// 这里按「新文件存在 → 新；旧文件存在 → 旧；都没有 → 旧」解析，
+    /// 让旧客户端与 5.13+ 同时可用；写入目标另由 `auth_file_write_path` 决定。
     pub fn auth_file_path(self) -> PathBuf {
+        let modern = self.auth_file_path_modern();
+        if modern.is_file() {
+            return modern;
+        }
+        let legacy = self.auth_file_path_legacy();
+        if legacy.is_file() {
+            return legacy;
+        }
+        legacy
+    }
+
+    /// 5.13+ 的登录态文件：`<数据根>/auth/<name>`（与客户端 `resolveAuthStorageDirectory` 一致）。
+    pub fn auth_file_path_modern(self) -> PathBuf {
+        self.data_root().join("auth").join(self.auth_file_name())
+    }
+
+    /// 旧版登录态文件：`.../CodeBuddyExtension/Data/Public/auth/<name>`（现已标记为 legacy）。
+    pub fn auth_file_path_legacy(self) -> PathBuf {
         self.auth_file_path_at(&home_dir(), HostOs::current())
     }
 
@@ -465,11 +488,14 @@ mod tests {
         let legacy = home_dir()
             .join(".local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
 
-        assert_eq!(WbVariant::Cn.auth_file_path(), legacy);
-        assert_ne!(
-            WbVariant::Cn.auth_file_path(),
-            WbVariant::Ai.auth_file_path()
+        // 5.13+ 起路径有两个候选（新 `<数据根>/auth`、旧 CodeBuddyExtension）；
+        // 解析结果只能落在两者之一，且两档位必须仍可区分。
+        let cn = WbVariant::Cn.auth_file_path();
+        assert!(
+            cn == WbVariant::Cn.auth_file_path_modern() || cn == legacy,
+            "解析路径必须是新布局或旧布局之一: {cn:?}"
         );
+        assert_ne!(cn, WbVariant::Ai.auth_file_path());
     }
 
     #[test]

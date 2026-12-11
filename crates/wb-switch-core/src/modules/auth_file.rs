@@ -88,6 +88,185 @@ const BACKUP_ABORT_HINT: &str = "为避免切坏后无法回滚，已取消本�
 请检查磁盘剩余空间、备份目录（~/.wb-switch/backups）是否可写、\
 以及是否被杀软拦截后再试。";
 
+// ---------------------------------------------------------------------------
+// 5.13+ 登录态：新路径、加密检测、整份快照
+// ---------------------------------------------------------------------------
+
+/// 写入目标路径。
+///
+/// 新目录（`<数据根>/auth`）存在或已出现 `.migrated` 标记，说明客户端已经是 5.13+，
+/// 此时**只能**写新路径（旧路径它根本不读）；否则沿用 legacy 路径兼容旧客户端。
+pub fn auth_file_write_path(variant: WbVariant) -> PathBuf {
+    auth_file_write_path_at(
+        &variant.auth_file_path_modern(),
+        &variant.auth_file_path_legacy(),
+    )
+}
+
+/// [`auth_file_write_path`] 的纯函数版本：单测注入临时路径，不碰真实 home。
+pub(crate) fn auth_file_write_path_at(modern: &Path, legacy: &Path) -> PathBuf {
+    let modern_dir_exists = modern.parent().is_some_and(|dir| dir.is_dir());
+    let migrated = modern.with_extension("info.migrated");
+    if modern.is_file() || modern_dir_exists || migrated.is_file() {
+        return modern.to_path_buf();
+    }
+    legacy.to_path_buf()
+}
+
+/// 客户端是否已启用加密登录态（`auth.accessToken` 是 `$wbEncrypted` 信封）。
+///
+/// 这是 5.13 起的「at-rest 加密」：整份文件仍可搬运，但**不能**再按 token 改写，
+/// 也读不到明文 token（保活/签到因此不可用）。
+pub fn client_uses_encrypted_auth(variant: WbVariant) -> bool {
+    read_auth_file(variant)
+        .map(|value| auth_value_is_encrypted(&value))
+        .unwrap_or(false)
+}
+
+/// 判定一份登录态 JSON 是否已加密（`auth.accessToken` 是 `$wbEncrypted` 信封）。
+///
+/// 单独抽出来是因为「加密与否」决定了整条切换/刷新策略，必须能脱离真实路径单测。
+pub(crate) fn auth_value_is_encrypted(value: &Value) -> bool {
+    value
+        .get("auth")
+        .map(|auth| crate::modules::account::is_envelope(auth, "accessToken"))
+        .unwrap_or(false)
+}
+
+/// 从认证文件读当前登录账号的 uid（`account.uid` 仍是明文，5.13 亦然）。
+///
+/// 只取 uid，不碰任何凭据字段；拿不到就返回 None，由调用方回退。
+pub fn current_account_uid(variant: WbVariant) -> Option<String> {
+    let value = read_auth_file(variant)?;
+    let account = value.get("account")?;
+    account
+        .get("uid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty())
+        .map(str::to_string)
+}
+
+/// 每个账号一份「整份登录态快照」的目录。
+pub fn auth_snapshot_dir() -> PathBuf {
+    crate::modules::config::store_dir().join("auth-snapshots")
+}
+
+/// 某账号的快照文件路径（按档位区分，避免国内版/国际版同名互相覆盖）。
+pub fn auth_snapshot_path(variant: WbVariant, uid: &str) -> PathBuf {
+    let safe: String = uid
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    auth_snapshot_dir().join(format!("{}-{safe}.info", variant.as_str()))
+}
+
+/// 采集当前登录态快照（整份文件字节级复制，不解密）。
+///
+/// 返回 `Ok(None)` 表示当前没有登录态文件（未登录），不算失败。
+/// 这正是 5.13+ 唯一可行的切号基础：加密文件只能整份搬。
+pub fn capture_auth_snapshot(variant: WbVariant) -> Result<Option<PathBuf>, String> {
+    capture_auth_snapshot_at(
+        &variant.auth_file_path(),
+        &auth_snapshot_dir(),
+        variant,
+        current_account_uid(variant).as_deref(),
+    )
+}
+
+/// [`capture_auth_snapshot`] 的可注入版本：单测注入源文件、目标目录与 uid。
+pub(crate) fn capture_auth_snapshot_at(
+    source: &Path,
+    dir: &Path,
+    variant: WbVariant,
+    uid: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    if !source.is_file() {
+        return Ok(None);
+    }
+    let Some(uid) = uid.map(str::trim).filter(|uid| !uid.is_empty()) else {
+        return Err("登录态文件里没有可识别的账号标识（account.uid），无法采集快照".to_string());
+    };
+    let dest = snapshot_path_in(dir, variant, uid);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建快照目录失败（{}）：{error}", parent.display()))?;
+    }
+    // 先写临时文件再改名：避免采集中途被打断留下半份快照。
+    let tmp = dest.with_extension("info.tmp");
+    std::fs::copy(source, &tmp).map_err(|error| format!("采集登录态快照失败：{error}"))?;
+    std::fs::rename(&tmp, &dest).map_err(|error| format!("保存登录态快照失败：{error}"))?;
+    Ok(Some(dest))
+}
+
+fn snapshot_path_in(dir: &Path, variant: WbVariant, uid: &str) -> PathBuf {
+    let safe: String = uid
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    dir.join(format!("{}-{safe}.info", variant.as_str()))
+}
+
+/// 用目标账号的快照覆盖写回当前登录态（客户端必须已关闭）。
+pub fn restore_auth_snapshot(variant: WbVariant, uid: &str) -> Result<(), String> {
+    restore_auth_snapshot_at(
+        &auth_snapshot_path(variant, uid),
+        &auth_file_write_path(variant),
+        uid,
+    )
+}
+
+/// [`restore_auth_snapshot`] 的可注入版本：单测注入快照与目标路径。
+pub(crate) fn restore_auth_snapshot_at(
+    snapshot: &Path,
+    target: &Path,
+    uid: &str,
+) -> Result<(), String> {
+    if !snapshot.is_file() {
+        return Err(format!(
+            "该客户端已启用加密登录态，切换只能整份还原快照；没有 {uid} 的快照。\
+请先在客户端登录一次该账号（然后立刻切回），之后即可一键切换"
+        ));
+    }
+    // 快照本身是客户端的完整文件，原样覆盖即可（字节级复制，不经过文本编解码）。
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建认证目录失败（{}）：{error}", parent.display()))?;
+    }
+    let tmp = target.with_extension("info.wbswitch-tmp");
+    std::fs::copy(snapshot, &tmp).map_err(|error| format!("写入登录态失败：{error}"))?;
+    std::fs::rename(&tmp, target).map_err(|error| {
+        // 清理残留的临时文件；失败也不影响主流程（下次会被覆盖）。
+        std::fs::remove_file(&tmp).ok();
+        format!("替换登录态失败：{error}")
+    })?;
+    let written =
+        read_auth_file_at(target).ok_or_else(|| "写入后无法解析登录态文件".to_string())?;
+    let actual = written
+        .get("account")
+        .and_then(|account| account.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if actual != uid {
+        return Err(format!(
+            "快照写回后账号不一致（期望 {uid}，实际 {actual}），已中止；请用备份恢复"
+        ));
+    }
+    Ok(())
+}
+
 fn backup_failure_hint(dir: &Path, error: std::io::Error) -> String {
     format!(
         "创建备份目录失败（{}）：{error}。{}",
@@ -233,26 +412,54 @@ pub fn build_auth_obj(acc: &Value) -> Value {
 
 /// 把账号写入官方认证文件（原子写 + 写后校验）。对照 server.py `write_account_to_auth_file`。
 pub fn write_account_to_auth_file(acc: &Value, variant: WbVariant) -> Result<(), String> {
-    write_account_to_auth_file_at(acc, &auth_file_path(variant))
+    write_account_to_auth_file_at(acc, &auth_file_write_path(variant))
 }
 
 fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String> {
+    // 5.13+ 的认证文件是加密信封，token 无法本地重建：按 token 改写会把明文塞进
+    // 客户端读不懂的文件（等于切号失效 + 破坏现有登录态）。此处**失败关闭**，
+    // 由上层改走「整份快照还原」。
+    if let Some(existing) = read_auth_file_at(path) {
+        let encrypted = existing
+            .get("auth")
+            .map(|auth| crate::modules::account::is_envelope(auth, "accessToken"))
+            .unwrap_or(false);
+        if encrypted {
+            return Err(format!(
+                "客户端已启用加密登录态（{}），不能再按令牌改写：请先登录该账号一次以采集快照，\
+之后切换会自动整份还原",
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            ));
+        }
+    }
     // Safe Live Sync：客户端树根不存在时**一个目录都不建**。
     //
-    // 认证文件实际落在 `<base>/CodeBuddyExtension/Data/Public/auth/<name>.info`。
-    // 其中 `Data/Public/auth/` 是客户端自己懒创建的——所以判据**不能**是"直接父目录存在"，
-    // 那会把「刚装好还没登录过」的正常场景也挡掉（集成测试当场抓到）。
-    // 正确的锚点是 `CodeBuddyExtension` 这一级：它在就说明客户端装过，可以放心补建下层。
-    //
-    // 这里曾无条件 `create_dir_all(parent)`：没装客户端的机器上执行切换会凭空造出
-    // 整条 `CodeBuddyExtension/Data/Public/auth`，把我们的目录结构塞进用户磁盘。
-    if let Some(anchor) = path.ancestors().nth(4) {
-        // 布局异常（层级不够）时不拦：宁可放行也不误伤未知结构。
-        if !anchor.is_dir() {
-            return Err(format!(
-                "未检测到该档位客户端的安装目录（{}），已停止写入以免凭空创建目录；\
+    // 旧布局落在 `<base>/CodeBuddyExtension/Data/Public/auth/<name>.info`，其锚点是
+    // `CodeBuddyExtension` 这一级；5.13+ 落在 `<数据根>/auth/<name>`，锚点就是数据根本身。
+    // 两种布局的父目录都叫 `auth`，**不能**用父目录名区分，必须看路径里有没有
+    // `CodeBuddyExtension` 这一层。
+    let is_legacy = path
+        .components()
+        .any(|component| component.as_os_str() == "CodeBuddyExtension");
+    if is_legacy {
+        if let Some(anchor) = path.ancestors().nth(4) {
+            // 布局异常（层级不够）时不拦：宁可放行也不误伤未知结构。
+            if !anchor.is_dir() {
+                return Err(format!(
+                    "未检测到该档位客户端的安装目录（{}），已停止写入以免凭空创建目录；\
 请先安装并启动一次该档位客户端后重试",
-                anchor.display()
+                    anchor.display()
+                ));
+            }
+        }
+    } else if let Some(root) = path.parent().and_then(|auth| auth.parent()) {
+        if !root.is_dir() {
+            return Err(format!(
+                "未检测到客户端数据根（{}），已停止写入以免凭空创建目录；\
+请先安装并启动一次该档位客户端后重试",
+                root.display()
             ));
         }
     }
@@ -444,6 +651,126 @@ fn parse_ts(v: Option<&Value>) -> Option<i64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 5.13+ 布局判定：新目录存在 / 已迁移标记 → 写新路径；否则写 legacy。
+    ///
+    /// 这条决定「切号写到哪里」。写错地方的后果是切换看起来成功、客户端毫无变化
+    /// （2026-12-11 的失效事故就是这么发生的）。
+    #[test]
+    fn write_path_prefers_modern_when_client_migrated() {
+        let dir = TempAuthDir::new();
+        let modern = dir
+            .0
+            .join("data")
+            .join("auth")
+            .join("workbuddy-desktop.info");
+        let legacy = dir
+            .0
+            .join("CodeBuddyExtension/Data/Public/auth")
+            .join("workbuddy-desktop.info");
+
+        // 新目录都不存在 → 回落 legacy（兼容 5.12 及更早）。
+        assert_eq!(
+            auth_file_write_path_at(&modern, &legacy),
+            legacy,
+            "没有新布局时必须写旧路径"
+        );
+
+        // 只有 .migrated 标记 → 也判为新客户端（迁移已发生但尚未写入文件）。
+        std::fs::create_dir_all(modern.parent().unwrap()).unwrap();
+        std::fs::write(modern.with_extension("info.migrated"), b"{}").unwrap();
+        assert_eq!(
+            auth_file_write_path_at(&modern, &legacy),
+            modern,
+            "迁移标记存在时必须写新路径"
+        );
+    }
+
+    /// 已加密的登录态不能被明文改写：必须失败关闭，交给快照路径。
+    #[test]
+    fn write_refuses_to_overwrite_encrypted_auth() {
+        let dir = TempAuthDir::new();
+        // 新布局：<root>/auth/<file>（锚点是 root 本身）
+        let root = dir.0.join("data");
+        let auth = root.join("auth").join("workbuddy-desktop.info");
+        std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        std::fs::write(
+            &auth,
+            json!({
+                "account": {"uid": "uid-a"},
+                "auth": {"accessToken": {"$wbEncrypted": 1, "envelope": "xxx"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let error = write_account_to_auth_file_at(&json!({"uid": "uid-b"}), &auth)
+            .expect_err("加密文件必须拒绝明文改写");
+        assert!(error.contains("加密登录态"), "{error}");
+        // 原文件不得被破坏。
+        let kept = read_auth_file_at(&auth).unwrap();
+        assert_eq!(kept["account"]["uid"], "uid-a");
+    }
+
+    /// 快照往返：整份字节保真（含加密信封），且写回后按 uid 校验能抓住串号。
+    #[test]
+    fn snapshot_round_trip_is_byte_exact_and_verifies_uid() {
+        let dir = TempAuthDir::new();
+        let source = dir.0.join("auth").join("workbuddy-desktop.info");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let payload = json!({
+            "account": {"uid": "uid-a", "nickname": {"$wbEncrypted": 1, "envelope": "n"}},
+            "auth": {"accessToken": {"$wbEncrypted": 1, "envelope": "a"}}
+        })
+        .to_string();
+        std::fs::write(&source, &payload).unwrap();
+
+        let snap_dir = dir.0.join("snapshots");
+        let snapshot = capture_auth_snapshot_at(&source, &snap_dir, WbVariant::Cn, Some("uid-a"))
+            .unwrap()
+            .expect("应生成快照");
+        assert_eq!(
+            std::fs::read(&snapshot).unwrap(),
+            std::fs::read(&source).unwrap(),
+            "快照必须字节保真（不能经过文本编解码）"
+        );
+
+        // 目标位置换成一个空文件，再用快照写回。
+        let target = dir.0.join("data/auth/workbuddy-desktop.info");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"{}").unwrap();
+        restore_auth_snapshot_at(&snapshot, &target, "uid-a").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), payload.as_bytes());
+
+        // uid 对不上必须拒绝（防止把 A 的快照当成 B 写进去）。
+        let error =
+            restore_auth_snapshot_at(&snapshot, &target, "uid-b").expect_err("uid 不一致必须中止");
+        assert!(error.contains("账号不一致"), "{error}");
+    }
+
+    /// 加密判定：明文 JWT / 缺字段都不算加密；只有信封对象才算。
+    #[test]
+    fn encrypted_auth_detection_matches_envelope_only() {
+        assert!(auth_value_is_encrypted(&json!({
+            "auth": {"accessToken": {"$wbEncrypted": 1, "envelope": "x"}}
+        })));
+        assert!(!auth_value_is_encrypted(&json!({
+            "auth": {"accessToken": "eyJhbGciOi..."}
+        })));
+        assert!(!auth_value_is_encrypted(&json!({"auth": {}})));
+        assert!(!auth_value_is_encrypted(&json!({})));
+    }
+
+    /// 没有快照时必须给出可执行的原因，而不是静默写明文。
+    #[test]
+    fn restore_without_snapshot_explains_how_to_fix() {
+        let dir = TempAuthDir::new();
+        let snapshot = dir.0.join("snapshots/cn-missing.info");
+        let target = dir.0.join("data/auth/workbuddy-desktop.info");
+        let error =
+            restore_auth_snapshot_at(&snapshot, &target, "uid-x").expect_err("无快照应报错");
+        assert!(error.contains("先在客户端登录一次该账号"), "{error}");
+    }
 
     /// Safe Live Sync：客户端树根不存在时一个目录都不建；已装但未登录过则允许补建下层。
     ///
@@ -637,19 +964,26 @@ mod tests {
     fn auth_file_path_is_expected_location() {
         let p = auth_file_path(WbVariant::Cn);
         let s = p.to_string_lossy();
+        // 5.13+ 起有两个合法落点：新 `<数据根>/auth` 或旧 `CodeBuddyExtension/...`。
         assert!(
-            s.contains("CodeBuddyExtension"),
-            "路径应包含 CodeBuddyExtension: {s}"
+            s.contains("CodeBuddyExtension") || p == WbVariant::Cn.auth_file_path_modern(),
+            "路径应为新布局或旧布局: {s}"
         );
         assert!(
             s.ends_with("workbuddy-desktop.info"),
             "文件名应为 workbuddy-desktop.info: {s}"
         );
 
-        // 国际版：同目录、不同文件
-        let ai = auth_file_path(WbVariant::Ai);
-        assert_eq!(ai.parent(), p.parent());
-        assert!(ai.to_string_lossy().ends_with("workbuddy-desktop-ai.info"));
+        // 国际版：同目录、不同文件。用 legacy 布局比较——5.13+ 下两档位的新目录
+        // 分别是 `.workbuddy/auth` 与 `.workbuddy-ai/auth`，父目录本就不同。
+        let ai_legacy = WbVariant::Ai.auth_file_path_legacy();
+        assert_eq!(
+            ai_legacy.parent(),
+            WbVariant::Cn.auth_file_path_legacy().parent()
+        );
+        assert!(ai_legacy
+            .to_string_lossy()
+            .ends_with("workbuddy-desktop-ai.info"));
     }
 
     #[test]

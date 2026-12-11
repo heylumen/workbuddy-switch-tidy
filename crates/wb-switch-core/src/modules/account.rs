@@ -190,6 +190,9 @@ pub fn account_meta(acc: &Value) -> Value {
         // 临时刷新失败（网络/代理/5xx）：与 needs_relogin 区分，提示"稍后重试"而非重新登录。
         "last_refresh_error": display_value(acc, "last_refresh_error"),
         "last_refresh_error_at": display_value(acc, "last_refresh_error_at"),
+        // 5.13+ 客户端加密登录态：本地刷新/保活已停用，需在界面说明原因，
+        // 否则用户只会看到「令牌过期」而误以为账号坏了。
+        "refreshSkippedReason": display_value(acc, "refresh_skipped_reason"),
         "createdAt": display_value(acc, "createdAt"),
         // 最近一次成功切换/使用该账号的时间；从未使用为 Null。
         "lastUsedAt": display_value(acc, "lastUsedAt"),

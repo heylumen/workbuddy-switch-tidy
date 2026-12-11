@@ -73,7 +73,10 @@ export function AccountsHealthBar({
         const days = Math.max(1, Math.ceil((refreshExpiresAt - now) / DAY_MS));
         reasons.push(`刷新令牌 ${days} 天内到期`);
       }
-      if (account.last_refresh_error) {
+      if (account.refreshSkippedReason) {
+        // 加密登录态：这不是账号坏了，而是本地无法刷新，提示要轻。
+        reasons.push("客户端已加密登录态，自动刷新停用");
+      } else if (account.last_refresh_error) {
         reasons.push("上次刷新失败");
       }
       if (expiresAt === null && refreshExpiresAt === null) {

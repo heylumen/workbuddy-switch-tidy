@@ -36,6 +36,8 @@ export interface AccountMeta {
   last_refresh_error?: string | null;
   /** 上次刷新失败的时间戳（毫秒）。 */
   last_refresh_error_at?: number | null;
+  /** 客户端加密登录态导致本地刷新/保活停用时的原因（5.13+）。 */
+  refreshSkippedReason?: string | null;
   /** 账号所属档位；缺省（旧后端/历史账号）按国内版处理。 */
   variant?: WbVariant;
   /**
