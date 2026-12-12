@@ -265,7 +265,7 @@ CLI 的 `audit-ownership` 与存储页都直接展示五档计数。
 本次写入值；`restore-delete-propagation` 只在当前值仍等于该写入值时恢复。只改行状态，
 不删 JSONL、不改 edge mapping，且受 `sync_delete_config.json` 开关约束。
 
-## 3.12 登录态加密与快照切号（2026-12-11，客户端 5.13+）
+## 3.12 登录态加密与快照切号（2026-12-11 首版；1.0.20 修正合并与复核）
 
 **客户端改了什么**：认证文件从
 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`
@@ -284,12 +284,20 @@ CLI 的 `audit-ownership` 与存储页都直接展示五档计数。
 - 读：新文件在→新，否则旧；写：新目录存在或 `.migrated` 在→只写新。
 - Safe Live Sync 锚点：两种布局父目录都叫 `auth`，**只能**用「路径里有没有 `CodeBuddyExtension`」区分。
 
-**快照切号**（`auth-snapshots/<variant>-<uid>.info`，字节级复制整份客户端文件）：
-1. 关客户端 → 2. 采集当前账号快照 → 3. 目标快照覆盖写回 → 4. 回读 `account.uid` 校验。
+**快照切号**（`auth-snapshots/<variant>-<uid>.info`，客户端文件的完整快照）：
+1. 关客户端 → 2. 采集当前账号快照 → 3. 用目标快照合并写回 → 4. 回读 `account.uid` 校验 →
+   5. 启动客户端后等待实际 `auth.uid` 收敛到目标账号。
+   合并规则（1.0.20）：保留当前文件的本机字段，只替换目标 `account` / `auth`；
+   `accounts` / `allAccounts` 只保留目标 uid，避免客户端启动时恢复上一个登录身份。
+   `$wbEncrypted` 信封原样搬运，不解析、不改写。
 快照会**过期**：客户端续期会轮换 refresh token 且只写活动文件，所以后台每 3 分钟把活动文件
 同步进当前账号快照；`status` / `auth-audit` 触发时也会保鲜。首次补齐用
 `capture-auth-snapshot` 或 `seed-snapshots`（从 `~/.wb-switch/backups/` 里挑最新信封备份回填，
 明文备份一律跳过）。
+
+**凭据双轨**：客户端加密登录态只证明客户端可登录，不代表工具账号库里的明文网页授权有效；
+积分 / 签到 / 用量查询仍依赖账号库的明文凭据。因此不能用「uid 与当前客户端一致」抑制
+`needs_relogin`；明文凭据被网关拒绝时，需要重新 OAuth 网页授权。
 
 **边界**：本工具不解密、不逆向信封；`$wbEncrypted` 存在时保活/签到/积分统计一律停用并说明原因
 （继续用旧明文令牌请求只会刷 401 并抬高风控特征）。
