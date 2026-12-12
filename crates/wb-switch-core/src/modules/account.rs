@@ -196,6 +196,8 @@ pub fn account_meta(acc: &Value) -> Value {
         "createdAt": display_value(acc, "createdAt"),
         // 最近一次成功切换/使用该账号的时间；从未使用为 Null。
         "lastUsedAt": display_value(acc, "lastUsedAt"),
+        // 注意：客户端加密登录态有效 ≠ 工具账号库里的明文网页凭据有效；
+        // 积分/签到走后者，所以不能因 uid 与当前客户端一致就抑制该标记。
         "needsRelogin": acc.get("needs_relogin").and_then(|v| v.as_bool()) == Some(true),
         "needsReloginReason": display_value(acc, "needs_relogin_reason"),
         // 企业版标记（issue #167）：读取时判定，供前端展示「企业版」徽标，历史数据零迁移。

@@ -18,6 +18,9 @@
 | NICKNAME_DOUBLE_MASK | 客户端 skeleton 的昵称已脱敏（`192****1033`），再套一层变 `1**********`，看着像读错账号 | 含 `*` 原样输出 | `73404b2` |
 | VERSION_NOT_BUMPED | 1.0.18 已发布，兼容性修复需要独立版本号 | 八处版本号统一 1.0.19，README 如实标注「构建中，最新已发布仍为 1.0.18」 | `73404b2` |
 | DESKTOP_LOOP_GAP | 快照自动采集只加在 server，桌面 EXE 用户享受不到（打第一版包时发现） | 同步加到 `spawn_background_loops` 并重打包 | `8b4c4fc` |
+| AUTH_SNAPSHOT_MERGE | 加密快照整份覆盖，可能把旧账号列表/本机字段一起带回去；文件写对也不代表客户端接受 | 移植 Koi `mergeAuth`：保留当前本机字段，只替换目标 account/auth，过滤 accounts/allAccounts；启动后等待实际 uid 收敛 | `SQUASHED` |
+| SECURITY_DEPS | `cargo audit` 报 3 个依赖漏洞：serde_json 三连、rustix、yanked serde 1.0.229 | serde_json 1.0.157、rustix 1.1.6、serde 1.0.230；`cargo audit` 0 漏洞，npm audit 0 | `SQUASHED` |
+| SECURITY_POLICY | GitHub Security 页无安全策略与公开公告 | 新增 `SECURITY.md`：私密报告入口、范围、凭据报告要求 | `SQUASHED` |
 
 ## Remaining
 
@@ -26,7 +29,7 @@
 | SWITCH_FIELD_TEST | 快照式切号尚未真机实测 | 切号会 `taskkill` 全部 `WorkBuddy-app.exe`，不能在会话内跑；需独立终端/桌面 EXE 验证「切过去 → 切回来」 |
 | SNAPSHOT_COVERAGE | 17 个账号中仍有 7 个无快照 | 只能各登录一次（工具会自动采集） |
 | TOKEN_FEATURES_OFF | 加密客户端上保活/签到/积分统计不可用 | 需官方 token 通道才能恢复；解密属逆向红线，不做 |
-| LARGEST_FILE_DEBT | `check-debt-ratchet.py`：`session_link.rs` 4490 行 > 基线 4385 | **HEAD 上即红，非本轮引入**；建议把 `SummaryCache` 抽成子模块 |
+| AUTH_WEB_CRED_DUALITY | 客户端加密登录态有效 ≠ 工具明文网页凭据有效；积分接口可能 401 | 不能用当前客户端 uid 抑制 `needs_relogin`；受影响账号需重新 OAuth 网页授权 |
 
 ## 本轮否证/约束（记录以免重走）
 

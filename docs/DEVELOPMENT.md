@@ -273,7 +273,7 @@ npm run smoke:exe        # 可选：直接校验可执行文件内嵌的前端�
 
 ### npm 版（webui）：**当前未发布，不要直接 publish**
 
-现状（2026-12-05 审计）：本地 `npm/` 已改名 `workbuddy-switch-tidy` 并升到 1.0.18，
+现状（2026-12-12）：本地 `npm/` 已改名 `workbuddy-switch-tidy`，版本随主版本同步到 1.0.20，
 但**从未发布到 npm**。npm 上的 `workbuddy-switch` 属于上游（最新 0.1.62，维护者非本仓库），
 按旧文档 `npm publish` 会因无发布权失败，或在有权限时把 1.0.12 推上去覆盖上游包名。
 

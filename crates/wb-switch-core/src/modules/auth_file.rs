@@ -622,6 +622,81 @@ pub fn restore_auth_snapshot(variant: WbVariant, uid: &str) -> Result<(), String
     )
 }
 
+/// 等待客户端启动后实际接受的账号变成 `uid`。
+///
+/// 文件写对不等于客户端接受：启动时客户端可能从 `allAccounts`/旧内存状态恢复。
+/// 与 Koi 的 `verifyAccount` 同口径，但这里只做只读复核，失败由调用方报错。
+pub fn wait_current_uid(variant: WbVariant, uid: &str, timeout_ms: u64) -> Result<(), String> {
+    let interval = std::time::Duration::from_millis(500);
+    let attempts = (timeout_ms / 500).max(1);
+    for _ in 0..attempts {
+        if current_account_uid(variant).as_deref() == Some(uid) {
+            return Ok(());
+        }
+        std::thread::sleep(interval);
+    }
+    Err(format!(
+        "客户端启动后登录态不是目标账号 {uid}（请关闭客户端后重试；切换前备份仍保留）"
+    ))
+}
+
+/// 合并当前登录态与本机保存的目标快照。
+///
+/// 只替换身份相关的 `account` / `auth`，保留当前文件里的本机字段（设备、路由、
+/// 窗口状态等）；`accounts` / `allAccounts` 只保留目标账号，避免客户端启动时
+/// 从旧账号列表恢复上一个登录身份。
+///
+/// 不解析、不改写 `$wbEncrypted` 信封：信封值原样从目标快照搬到结果里。
+pub(crate) fn merge_auth_documents(
+    current: &Value,
+    target: &Value,
+    uid: &str,
+) -> Result<Value, String> {
+    let target_object = target
+        .as_object()
+        .ok_or_else(|| "目标快照不是 JSON 对象".to_string())?;
+    let account = target_object
+        .get("account")
+        .cloned()
+        .ok_or_else(|| "目标快照缺少 account".to_string())?;
+    let actual = account
+        .get("uid")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if actual != uid {
+        return Err(format!(
+            "目标快照账号不一致（期望 {uid}，实际 {actual}），已中止"
+        ));
+    }
+    let auth = target_object
+        .get("auth")
+        .cloned()
+        .ok_or_else(|| "目标快照缺少 auth".to_string())?;
+    let mut root = current.as_object().cloned().unwrap_or_default();
+    root.insert("account".to_string(), account.clone());
+    root.insert("auth".to_string(), auth);
+    // 目标账号的旧快照可能包含其他账号；客户端会从这两个数组里恢复 lastLogin。
+    // 只保留目标 uid，避免旧身份在启动时被找回。
+    for field in ["accounts", "allAccounts"] {
+        let Some(items) = target_object.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        let mut kept: Vec<Value> = Vec::new();
+        for item in items {
+            if item.get("uid").and_then(Value::as_str) == Some(uid)
+                && !kept.iter().any(|existing| existing == item)
+            {
+                kept.push(item.clone());
+            }
+        }
+        if kept.is_empty() {
+            kept.push(account.clone());
+        }
+        root.insert(field.to_string(), Value::Array(kept));
+    }
+    Ok(Value::Object(root))
+}
+
 /// [`restore_auth_snapshot`] 的可注入版本：单测注入快照与目标路径。
 pub(crate) fn restore_auth_snapshot_at(
     snapshot: &Path,
@@ -634,13 +709,28 @@ pub(crate) fn restore_auth_snapshot_at(
 请先在客户端登录一次该账号（然后立刻切回），之后即可一键切换"
         ));
     }
-    // 快照本身是客户端的完整文件，原样覆盖即可（字节级复制，不经过文本编解码）。
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("创建认证目录失败（{}）：{error}", parent.display()))?;
     }
+    // 已有登录态时合并，而不是整份覆盖：保留当前客户端的本机字段，只换身份。
+    // 没有目标文件（首次安装/目录被清空）时才回退为整份快照复制。
+    let bytes = if target.is_file() {
+        let current_raw = std::fs::read_to_string(target)
+            .map_err(|error| format!("读取当前登录态失败：{error}"))?;
+        let current: Value = serde_json::from_str(&current_raw)
+            .map_err(|error| format!("当前登录态不是合法 JSON，未切换：{error}"))?;
+        let target_raw = std::fs::read_to_string(snapshot)
+            .map_err(|error| format!("读取目标快照失败：{error}"))?;
+        let target_value: Value = serde_json::from_str(&target_raw)
+            .map_err(|error| format!("目标快照不是合法 JSON：{error}"))?;
+        serde_json::to_vec(&merge_auth_documents(&current, &target_value, uid)?)
+            .map_err(|error| format!("生成合并登录态失败：{error}"))?
+    } else {
+        std::fs::read(snapshot).map_err(|error| format!("读取目标快照失败：{error}"))?
+    };
     let tmp = target.with_extension("info.wbswitch-tmp");
-    std::fs::copy(snapshot, &tmp).map_err(|error| format!("写入登录态失败：{error}"))?;
+    std::fs::write(&tmp, &bytes).map_err(|error| format!("写入登录态失败：{error}"))?;
     std::fs::rename(&tmp, target).map_err(|error| {
         // 清理残留的临时文件；失败也不影响主流程（下次会被覆盖）。
         std::fs::remove_file(&tmp).ok();
@@ -1106,15 +1196,17 @@ mod tests {
         assert_eq!(kept["account"]["uid"], "uid-a");
     }
 
-    /// 快照往返：整份字节保真（含加密信封），且写回后按 uid 校验能抓住串号。
+    /// 快照恢复：保留本机字段、只换目标身份、过滤旧账号列表，并校验 uid 串号。
     #[test]
-    fn snapshot_round_trip_is_byte_exact_and_verifies_uid() {
+    fn snapshot_round_trip_merges_local_state_and_verifies_uid() {
         let dir = TempAuthDir::new();
         let source = dir.0.join("auth").join("workbuddy-desktop.info");
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         let payload = json!({
             "account": {"uid": "uid-a", "nickname": {"$wbEncrypted": 1, "envelope": "n"}},
-            "auth": {"accessToken": {"$wbEncrypted": 1, "envelope": "a"}}
+            "auth": {"accessToken": {"$wbEncrypted": 1, "envelope": "a"}},
+            "accounts": [{"uid": "uid-a"}, {"uid": "uid-old"}],
+            "allAccounts": [{"uid": "uid-a"}, {"uid": "uid-old"}]
         })
         .to_string();
         std::fs::write(&source, &payload).unwrap();
@@ -1129,12 +1221,48 @@ mod tests {
             "快照必须字节保真（不能经过文本编解码）"
         );
 
-        // 目标位置换成一个空文件，再用快照写回。
+        // 目标位置放一份“当前本机”登录态，再用快照写回。
         let target = dir.0.join("data/auth/workbuddy-desktop.info");
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::write(&target, b"{}").unwrap();
+        std::fs::write(
+            &target,
+            json!({
+                "machineId": "local-machine",
+                "window": {"width": 1200},
+                "account": {"uid": "uid-old"},
+                "auth": {"accessToken": "old"},
+                "accounts": [{"uid": "uid-old"}, {"uid": "uid-a"}],
+                "allAccounts": [{"uid": "uid-old"}, {"uid": "uid-a"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
         restore_auth_snapshot_at(&snapshot, &target, "uid-a").unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), payload.as_bytes());
+        let written = read_auth_file_at(&target).unwrap();
+        assert_eq!(written["account"]["uid"], "uid-a");
+        assert_eq!(
+            written["auth"]["accessToken"],
+            json!({"$wbEncrypted": 1, "envelope": "a"}),
+            "目标信封必须原样保留"
+        );
+        assert_eq!(written["machineId"], "local-machine", "本机字段必须保留");
+        assert_eq!(written["window"]["width"], 1200);
+        assert!(
+            written["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["uid"] == "uid-a"),
+            "旧账号不能留在 accounts 里"
+        );
+        assert!(
+            written["allAccounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["uid"] == "uid-a"),
+            "旧账号不能留在 allAccounts 里"
+        );
 
         // uid 对不上必须拒绝（防止把 A 的快照当成 B 写进去）。
         let error =

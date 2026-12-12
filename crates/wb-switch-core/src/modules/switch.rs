@@ -521,6 +521,12 @@ pub fn switch_account(
     if restart {
         progress("正在启动 WorkBuddy…");
         launch_workbuddy(variant, Some(&progress))?;
+        if encrypted_auth {
+            // 加密客户端启动时可能从旧账号列表恢复；写后校验不够，必须等它真正接受目标 uid。
+            let target_uid = account::get_str(&acc, "uid").unwrap_or_default();
+            progress("正在确认客户端已接受目标账号…");
+            auth_file::wait_current_uid(variant, &target_uid, 10_000)?;
+        }
     }
     progress("切换完成");
 

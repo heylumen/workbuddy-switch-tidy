@@ -271,10 +271,11 @@ async fn refresh_account_token_inner(mut account: Value) -> Value {
     // 这里直接短路，明确告诉界面「刷新已停用」，而不是伪装成「登录过期」。
     let variant = crate::modules::account::variant_of(&account);
     if crate::modules::auth_file::client_uses_encrypted_auth(variant) {
+        // 客户端登录态有效不代表工具账号库里的明文网页凭据有效；
+        // 积分/签到仍依赖后者。这里只短路本地刷新，不得清理 needs_relogin。
         account["refresh_skipped"] = json!(true);
-        account["refresh_skipped_reason"] = json!(
-            "客户端已启用加密登录态：本地无法重建令牌，保活/刷新已停用（请在客户端内保持登录）"
-        );
+        account["refresh_skipped_reason"] =
+            json!("客户端已启用加密登录态：本地无法刷新网页授权；积分/签到需要重新 OAuth 授权");
         return account;
     }
     // 跨进程认证锁：与 switch_account 的快照/导出互斥，避免切换写回刷新前的旧令牌。
