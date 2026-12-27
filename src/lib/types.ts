@@ -120,6 +120,165 @@ export interface ImportResult {
   overwritten: number;
 }
 
+export interface SessionTurnSummary {
+  index: number;
+  hasUserMessage: boolean;
+  userText: string;
+  summary: string;
+  assistantText: string;
+  assistantTruncated: boolean;
+  steps: number;
+  toolCalls: number;
+  commands: number;
+  filesChanged: string[];
+  filesChangedTotal: number;
+  toolsUsed: string[];
+  failures: number;
+  startedAt: number;
+  endedAt: number;
+  durationMs: number;
+}
+
+export interface SessionTranscriptReport {
+  sessionId: string;
+  variant: string;
+  title: string;
+  cwd: string;
+  path: string;
+  fileBytes: number;
+  scannedBytes: number;
+  badLines: number;
+  skippedLargeLines: number;
+  truncated: boolean;
+  turnCount: number;
+  totalToolCalls: number;
+  totalCommands: number;
+  totalFilesChanged: number;
+  totalFailures: number;
+  turns: SessionTurnSummary[];
+}
+
+/** 会话工作目录不一致的来源（新目录凭什么这么定）。 */
+export type CwdSource = "userSpecified" | "spacePrimaryFolder" | "spaceFolder" | "recentWorkspace" | "unknown";
+
+/** 一条会话 cwd 与空间目录不一致的记录。 */
+export interface SessionCwdIssue {
+  sessionId: string;
+  title: string;
+  oldCwd: string;
+  /** 建议的新目录；null 表示无可靠来源，需用户指定。 */
+  newCwd: string | null;
+  source: CwdSource;
+  /** high / medium / low / none。 */
+  confidence: string;
+  spaceId: string | null;
+  spaceName: string | null;
+  /** 旧目录下是否找到会话正文 jsonl。 */
+  bodyFound: boolean;
+}
+
+/** cwd 修复检测结果。 */
+export interface SessionCwdDetectReport {
+  variant: string;
+  dbPath: string;
+  issueCount: number;
+  issues: SessionCwdIssue[];
+  /** 检测到的空间目录（用于用户指定时的下拉候选）。 */
+  knownFolders: string[];
+}
+
+/** 按旧目录检索到的会话（自动检测无结果时的手动映射候选）。 */
+export interface SessionCwdCandidate {
+  sessionId: string;
+  title: string;
+  oldCwd: string;
+  spaceName: string | null;
+  bodyFound: boolean;
+  suggestedCwd: string | null;
+  suggestedSource: CwdSource | null;
+}
+
+/** 用户在面板里对某条会话指定的目标目录；`newCwd` 为空表示显式跳过。 */
+export interface CwdOverride {
+  sessionId: string;
+  newCwd: string;
+}
+
+/** cwd 修复执行结果（含恢复清单）。 */
+export interface SessionCwdRepairResult {
+  variant: string;
+  dbBackup: string;
+  sessionsUpdated: number;
+  bodiesMoved: number;
+  bodiesSkipped: number;
+  sidecarsMoved: number;
+  sidecarsSkipped: number;
+  snapshotsUpdated: number;
+  snapshotFilesUpdated: string[];
+  restoreNotes: string[];
+}
+
+/** 带客户端守护的修复结果：修复明细扁平展开，额外带关闭/重启状态。 */
+export interface SessionCwdRepairWithRestartResult extends SessionCwdRepairResult {
+  wasRunning: boolean;
+  closed: boolean;
+  restarted: boolean;
+  restartError: string | null;
+}
+
+/** 空间残留中的单个磁盘产物（正文 / 回滚日志 / 关联文件 / 子目录）。 */
+export interface ResidualArtifact {
+  path: string;
+  relativePath: string;
+  kind: "body" | "rollback" | "dir" | "sidecar" | (string & {});
+  bytes: number;
+  isDir: boolean;
+  modifiedAt: number | null;
+}
+
+/** 一条可移入回收站的残留会话（已软删残留 或 数据库无记录的孤立产物）。 */
+export interface ResidualSession {
+  sessionId: string;
+  reason: "deletedSession" | "orphanFiles" | (string & {});
+  title: string | null;
+  uid: string | null;
+  spaceId: string | null;
+  spaceName: string | null;
+  spaceDeleted: boolean;
+  cwd: string | null;
+  deletedAt: number | null;
+  workspaces: string[];
+  totalBytes: number;
+  modifiedAt: number | null;
+  artifacts: ResidualArtifact[];
+}
+
+/** 空间残留扫描报告（只读）。 */
+export interface ResidualScanReport {
+  variant: string;
+  dataRoot: string;
+  projectsDir: string;
+  workbuddyRunning: boolean;
+  items: ResidualSession[];
+  totalBytes: number;
+}
+
+/** 空间残留清理时的逐会话错误。 */
+export interface ResidualCleanError {
+  sessionId: string;
+  message: string;
+}
+
+/** 空间残留清理结果（移入回收站；freedBytes 为移出 projects/ 的字节数，回收站清空前仍占磁盘）。 */
+export interface ResidualCleanResult {
+  variant: string;
+  removedSessions: number;
+  removedArtifacts: number;
+  freedBytes: number;
+  removedEmptyDirs: string[];
+  errors: ResidualCleanError[];
+}
+
 export interface Session {
   id: string;
   title: string;
@@ -597,6 +756,12 @@ export interface CheckinResult {
   error?: string;
   /** 国际版签到活动未开放时的业务判定；不写成功日志、不计入失败重试。 */
   inactive?: boolean;
+  /** `skipped` 时的具体原因（auto_checkin_disabled / enterprise_account / encrypted_envelope / risk_control 等）。 */
+  reason?: string;
+  /** 人类可读说明（未开放原因、跳过原因、风控提示等）。 */
+  message?: string;
+  /** 本次签到获得的积分数（服务端返回时透传，如国际版每日 25 积分）。 */
+  credit?: number | null;
 }
 
 export interface TravelConfig {
@@ -626,6 +791,8 @@ export interface RateLimitEntry {
 /** 一个账号当前受限的全部模型（按 `resetAt` 升序）。 */
 export interface AccountRateLimits {
   accountId: string;
+  /** 账号所属档位（后端按账号库 id 反查；旧版本后端无此字段）。 */
+  variant?: WbVariant | null;
   limited: RateLimitEntry[];
 }
 
@@ -1221,6 +1388,8 @@ export interface LimitEvent {
   accountUid?: string | null;
   model?: string | null;
   active: boolean;
+  /** 账号所属档位：国内版与国际版账号的限额事件需要能区分（旧数据可能为 null）。 */
+  variant?: WbVariant | null;
 }
 
 /** 限额台账：事件列表 + 仍在限额中的计数（适配层产物）。 */

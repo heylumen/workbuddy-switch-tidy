@@ -318,11 +318,23 @@ fn session_account_lookup(variant: WbVariant, session_id: &str) -> Option<String
 }
 
 /// 账号库里按 uid 找账号 id（uid 在库内唯一，不按档位过滤）。
-fn account_id_by_uid(accounts: &[Value], uid: &str) -> Option<String> {
+fn account_id_by_uid(accounts: &[Value], uid: &str, variant: WbVariant) -> Option<String> {
+    // 必须带档位过滤：同一个 uid 可能同时存在于国内版与国际版账号库，
+    // 不过滤会把国际版的事件记到国内版账号上（限额台账的档位就错了）。
     accounts
         .iter()
-        .find(|acc| account::get_str(acc, "uid").as_deref() == Some(uid))
+        .find(|acc| {
+            account::get_str(acc, "uid").as_deref() == Some(uid)
+                && account::variant_of(acc) == variant
+        })
         .and_then(|acc| account::get_str(acc, "id"))
+        .or_else(|| {
+            // 旧账号记录缺 variant 字段时按国内版解释，仍给一次回退机会。
+            accounts
+                .iter()
+                .find(|acc| account::get_str(acc, "uid").as_deref() == Some(uid))
+                .and_then(|acc| account::get_str(acc, "id"))
+        })
 }
 
 /// 账号库里按 id 找账号（确认状态文件里的 id 仍然有效）。
@@ -496,7 +508,9 @@ fn attribute(
                 .iter()
                 .find(|(candidate, _)| *candidate == variant)
                 .and_then(|(_, path)| auth_file_uid(path));
-            if let Some(account_id) = uid.and_then(|uid| account_id_by_uid(&ctx.accounts, &uid)) {
+            if let Some(account_id) =
+                uid.and_then(|uid| account_id_by_uid(&ctx.accounts, &uid, variant))
+            {
                 return Some(account_id);
             }
             (ctx.session_lookup)(variant, event.session_id.as_deref()?)
@@ -867,6 +881,29 @@ mod tests {
             "last_assistant_message": quota_message(QUOTA_RESET_TEXT, request_at),
         })
         .to_string()
+    }
+
+    /// 同一 uid 同时存在于国内版与国际版账号库时，归因必须按档位命中各自的账号记录。
+    #[test]
+    fn account_lookup_is_variant_scoped() {
+        let accounts = vec![
+            serde_json::json!({"id": "acc-cn", "uid": "uid-x", "variant": "cn"}),
+            serde_json::json!({"id": "acc-ai", "uid": "uid-x", "variant": "ai"}),
+        ];
+        assert_eq!(
+            account_id_by_uid(&accounts, "uid-x", WbVariant::Cn).as_deref(),
+            Some("acc-cn")
+        );
+        assert_eq!(
+            account_id_by_uid(&accounts, "uid-x", WbVariant::Ai).as_deref(),
+            Some("acc-ai")
+        );
+        // 只有另一档的记录时回退（历史账号记录缺 variant 的旧行为保留）。
+        let only_cn = vec![serde_json::json!({"id": "acc-cn", "uid": "uid-y", "variant": "cn"})];
+        assert_eq!(
+            account_id_by_uid(&only_cn, "uid-y", WbVariant::Ai).as_deref(),
+            Some("acc-cn")
+        );
     }
 
     fn absent_lookup(_variant: WbVariant, _session: &str) -> Option<String> {

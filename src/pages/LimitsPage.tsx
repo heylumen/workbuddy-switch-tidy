@@ -15,9 +15,18 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
+import { variantLabel } from "@/lib/variant";
 import type { AccountMeta, LimitEvent, LimitsLedger } from "@/lib/types";
 
 type RangeKey = "7d" | "30d" | "total";
+
+/** 档位筛选：国内版与国际版的限额是两套账号/额度，必须能分开看。 */
+type VariantFilter = "all" | "cn" | "ai";
+const VARIANT_FILTER_OPTIONS: { key: VariantFilter; label: string }[] = [
+  { key: "all", label: "全部档位" },
+  { key: "cn", label: "国内版" },
+  { key: "ai", label: "国际版" },
+];
 
 const RANGE_OPTIONS: { key: RangeKey; label: string; days?: number }[] = [
   { key: "7d", label: "近 7 天", days: 7 },
@@ -115,7 +124,14 @@ function LimitRow({
         {formatDateTime(event.occurredAt)}
       </td>
       <td className="px-3 py-2.5 text-xs font-medium truncate" title={event.accountUid ? `${accountName(event.accountUid, accounts)}（${event.accountUid}）` : undefined}>
-        {accountName(event.accountUid, accounts)}
+        <span className="inline-flex items-center gap-1.5">
+          <span className="truncate">{accountName(event.accountUid, accounts)}</span>
+          {event.variant && (
+            <span className="shrink-0 rounded border border-border px-1 py-px text-[10px] font-normal text-muted-foreground">
+              {variantLabel(event.variant)}
+            </span>
+          )}
+        </span>
       </td>
       <td className="px-3 py-2.5 text-xs truncate" title={event.model ?? "未知模型"}>
         {event.model || "未知模型"}
@@ -151,6 +167,7 @@ export default function LimitsPage() {
   const [ledger, setLedger] = useState<LimitsLedger | null>(null);
   const [accounts, setAccounts] = useState<AccountMeta[]>([]);
   const [range, setRange] = useState<RangeKey>("7d");
+  const [variantFilter, setVariantFilter] = useState<VariantFilter>("all");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
@@ -187,8 +204,11 @@ export default function LimitsPage() {
 
   const events = useMemo(() => {
     const list = ledger?.events ?? [];
-    return [...list].sort((left, right) => right.occurredAt - left.occurredAt);
-  }, [ledger]);
+    const filtered = list.filter(
+      (event) => variantFilter === "all" || (event.variant ?? "cn") === variantFilter,
+    );
+    return [...filtered].sort((left, right) => right.occurredAt - left.occurredAt);
+  }, [ledger, variantFilter]);
 
   const activeEvents = useMemo(
     () => events.filter((event) => event.active && event.resetAt - now > 0),
@@ -218,6 +238,20 @@ export default function LimitsPage() {
           {loading && !ledger ? (
             <Skeleton className="h-8 w-44 rounded-lg" aria-hidden="true" />
           ) : (
+            <>
+            <Tabs
+              className="min-w-0 gap-0"
+              value={variantFilter}
+              onValueChange={(value) => setVariantFilter(value as VariantFilter)}
+            >
+              <TabsList className="h-auto w-fit" aria-label="档位筛选">
+                {VARIANT_FILTER_OPTIONS.map((option) => (
+                  <TabsTrigger key={option.key} value={option.key} className="px-3">
+                    {option.label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+            </Tabs>
             <Tabs
               className="min-w-0 gap-0"
               value={range}
@@ -231,6 +265,7 @@ export default function LimitsPage() {
                 ))}
               </TabsList>
             </Tabs>
+            </>
           )}
           <Button
             className="shrink-0"
@@ -344,7 +379,7 @@ export default function LimitsPage() {
             <Card className="min-w-0 gap-0 rounded-xl py-0 shadow-none">
               <CardHeader className="px-4 pt-3 pb-0 sm:px-5">
                 <CardDescription className="text-xs">
-                  按发生时间倒序排列；账号与模型来自会话反查，仅供参考。
+                  按发生时间倒序排列；账号与模型来自会话反查，仅供参考。国内版与国际版账号的限额分开统计。
                 </CardDescription>
               </CardHeader>
               <CardContent className="px-0 pt-2 pb-2 sm:px-0">

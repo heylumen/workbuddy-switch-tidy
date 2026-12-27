@@ -12,14 +12,16 @@
       ┌─────────┴──────────┐
       │                    │
 ┌─────▼──────┐      ┌──────▼────────┐
-│ src-tauri  │      │ wb-switch-    │   桌面：Tauri 命令（117 个）
-│ (桌面壳)    │      │ server        │   WebUI：HTTP 路由（99 条）+ token 鉴权
+│ src-tauri  │      │ wb-switch-    │   桌面：Tauri 注册命令 140 个
+│ (桌面壳)    │      │ server        │   WebUI：HTTP 路由 121 条 + token 鉴权
 └─────┬──────┘      └──────┬────────┘
       └─────────┬──────────┘
         ┌───────▼──────────────────────────┐
         │ wb-switch-core（业务核心，纯 Rust）│
         └──────────────────────────────────┘
 ```
+
+> 上图为 2026-12-27 门禁实测值（`check-command-routes.py`：注册 140 / 声明 140，HTTP 路由 121 条，前端引用 121 个；命令与路由数随功能增长，以脚本实测为准）。
 
 - **同源双通道**：前端只调 `src/lib/api.ts` 的 `call()`；桌面走 `invoke`，WebUI 走
   `ROUTES` 表映射到 HTTP。两侧命令名必须一致，由 `scripts/check-command-routes.py` 强制。
@@ -31,10 +33,11 @@
 | 账号 | `account` `account_circuit` `account_memory` `account_merge` `variant` `oauth` `refresh` | 账号库读写、连续失败熔断、人格/记忆合并、档位（国内版/国际版）、登录与令牌刷新 |
 | 切换 | `switch` `auth_file` `auth_transaction` `process` `rate_limit_events` `rotate` | 切号主流程（备份→关客户端→写认证→启动）、切号互斥、频率保护、自动轮换 |
 | 会话 | `session`（+ `session/{list,store,rows,identity,equivalent,export,search,canonical,divergence,copy_progress,body_index,copy_path,link_pairs,move_owner}`） | 列表、读取、等价判定、复制、导出、搜索、逻辑会话、差异比对、正文索引、复制路径规划、归属迁移 |
+| 会话扩展 | `session_cwd_repair` `session_transcript` `session_handoff` | 工作目录检测与重绑定（备份/回滚/客户端守护）、只读一轮工作摘要与三视图解析、接续副本与交接简报 |
 | 关联与分组 | `session_link`（+ `session_link/prune`）`session_groups` `session_pinned` `session_backup` | 跨账号关联、同名分组、置顶同步、DB 快照备份、孤立基线清理 |
-| 用量 | `credits` `credit_usage` `official_usage` `token_stats` `limits` `travel` | 积分到期、积分消耗统计、官方用量、Token 统计（增量读 + 缓存）、限额台账 |
+| 用量 | `credits` `credit_usage` `official_usage` `token_stats` `limits` `travel` `checkin` | 积分到期、积分消耗统计、官方用量、Token 统计（增量读 + 缓存）、限额台账、国内/国际签到与错峰调度 |
 | 宿主适配 | `codebuddy_cli` `codebuddy_ide` `codebuddy_ide_session*` `codebuddy_cn_ide` `vscode_ext` `vscode_session*` `vscode_cn_inject` `jetbrains` `linux_keyring` | CodeBuddy CLI / IDE / VS Code 插件 / JetBrains 的凭据写入与运行进程处理 |
-| 运维 | `storage` `session_recover` `storage_audit` `storage_ownership` `storage_quarantine` `storage_dedupe` `storage_trim` `config` `error_log` `export_import` `encrypted_backup` `update` `notifications` `http_response` `env_check` | 存储与回收站、占用审计、正文归属体检、隔离、去重测算、轻量接续、路径与原子写、错误日志、导入导出、加密备份、更新检查、环境变量体检 |
+| 运维 | `storage` `session_recover` `storage_audit` `storage_ownership` `storage_quarantine` `storage_dedupe` `storage_trim` `storage_workspace` `session_residual` `config` `error_log` `export_import` `encrypted_backup` `update` `notifications` `http_response` `env_check` | 存储与回收站（含 `kind:files` 多文件条目）、占用审计、正文归属体检、隔离、去重测算、轻量接续、工作区快照审计与清理、残留深度扫描与回收站化清理、路径与原子写、错误日志、导入导出、加密备份、更新检查、环境变量体检 |
 
 `session.rs` 仍保留编排逻辑；纯函数与数据访问已下沉到 `session/` 子模块。`session.rs`
 行数由债务棘轮锁定，只减不增。
@@ -62,6 +65,15 @@
    **目标账号档位**的 `SessionPaths`，不能用命令行 `--variant`。
 2. 复制成功但截尾失败时，重跑 `handoff-copy` 会因「已存在等价副本」拿不到新 id；
    用 `shape-handoff --session <副本id> --brief-from <源id> --variant <档位>` 补这一步。
+
+**上游变迁与本 fork 的取舍（2026-12-27）**：原上游 `changexbc/workbuddy-switch` 已 404；
+`wsyh4567/workbuddy-switch` 是 2026-08-19 冻结的原始源仓库；活跃维护线为
+`zhujinrun/workbuddy-switch`（v0.1.63–0.1.67，首个提交 b71c435「接手维护」）。
+两 fork 的架构已分叉（上游按成员原生快照切号、用 session 表多账号列表；本 fork 用
+`~/.wb-switch/auth-snapshots/` 快照 + 加密快照 mergeAuth）。上游结论供参考但不直接照搬：
+OAuth 扫码凭据切入客户端可能被平台吊销（236eb6a）——本 fork 加密客户端只走快照还原，
+明文旧客户端仍写 token；本 fork 同步判定的归一规则是「只替换本副本 sessionId，其它 sessionId
+保留为保守差异」，与上游「同时归一双方 id」不同，改动会牵动全部同步 verdict，刻意保持。
 
 **迁移（零拷贝换归属）的适用边界**（`audit-migration` 实测）：正文不按账号分目录，
 归属只由 `sessions.user_id` 决定，所以「换号继续」本来可以是一条 UPDATE。但两条守卫
@@ -287,8 +299,11 @@ CLI 的 `audit-ownership` 与存储页都直接展示五档计数。
 **快照切号**（`auth-snapshots/<variant>-<uid>.info`，客户端文件的完整快照）：
 1. 关客户端 → 2. 采集当前账号快照 → 3. 用目标快照合并写回 → 4. 回读 `account.uid` 校验 →
    5. 启动客户端后等待实际 `auth.uid` 收敛到目标账号。
-   合并规则（1.0.20）：保留当前文件的本机字段，只替换目标 `account` / `auth`；
-   `accounts` / `allAccounts` 只保留目标 uid，避免客户端启动时恢复上一个登录身份。
+   合并规则（1.0.20 起保留本机字段合并；**1.0.21 起保留多账号列表**）：保留当前文件的本机字段，只替换目标 `account` / `auth`；
+   `accounts` / `allAccounts` 合并保留（current ∪ 目标 ∪ 目标自身，按 uid 去重、目标排首位），
+   **只给目标标 `lastLogin=true`**（客户端多账号列表读这两个数组，按 `lastLogin` 判定当前身份；
+   旧版过滤成只剩目标 uid 会把客户端已登录的第二个账号从列表里抹掉）。
+   快照自动采集与保鲜遍历全部档位（cn / ai），不再只处理第一个已登录档位。
    `$wbEncrypted` 信封原样搬运，不解析、不改写。
 快照会**过期**：客户端续期会轮换 refresh token 且只写活动文件，所以后台每 3 分钟把活动文件
 同步进当前账号快照；`status` / `auth-audit` 触发时也会保鲜。首次补齐用
@@ -301,6 +316,93 @@ CLI 的 `audit-ownership` 与存储页都直接展示五档计数。
 
 **边界**：本工具不解密、不逆向信封；`$wbEncrypted` 存在时保活/签到/积分统计一律停用并说明原因
 （继续用旧明文令牌请求只会刷 401 并抬高风控特征）。
+
+## 3.13 账号发现、健康细分、目录修复、残留回收与会话查看器（2026-12-27）
+
+- **本机登录账号闭环**：账号页恢复「导入本机账号 / 导入本机国际版账号」按钮后，再加一层自动发现：
+  按当前档位比对 `get_status` 的本机 `uid` 与账号库（`account.id` 也认作匹配键），未入库显示横幅与一键导入。
+  **只提醒、不自动写库**；`status.variant` 与页面档位不一致时不出提示。设置页快照总览把已有/缺失快照账号
+  都按档位解析为显示名并逐条展示。
+- **账号健康细分**：`src/lib/account-health.ts` 纯函数判定 `revoked / relogin / expired / fetch_error /
+  enterprise_quota / ok`（优先级从高到低），`expiresAt` 兼容秒级与字符串时间戳；账号卡片显示单个最高优先级徽标，
+  账号页支持按状态筛选（含「需关注（全部异常）」）。
+- **本地 id 主键口径**：账号库每条记录必有本地 UUID `id`（`upsert_collected_account` 与 `upsert_account_in`
+  都会在缺失/冲突时生成并保留已有 id）。身份匹配规则：显式带档位时按「uid + 档位」，uid 为空才回退真实邮箱；
+  刷新回写缺档位字段时按 uid 匹配并继承已有档位（否则会重复追加，issue #111）。**任何情况下**非空 uid 不同
+  的账号不会仅凭外部带来的同 `id` 互相覆盖，追加时若 `id` 已被占用则换发新 UUID。故不采用「纯 id 匹配、
+  uid 只做参考」的激进改写（那会破坏无 id 旧记录与刷新回写收敛）。
+- **工作目录修复（`session_cwd_repair.rs`）**：移植上游 zhujinrun 最新版（含空间目录集合判定、空目标显式跳过、
+  迁移附属数据、完成后自动关弹框等修复），本地核对 `sessions.space_id / is_playground`、`spaces`、
+  `space_folders`、`workspaces` 表均存在。写前 SQLite 在线备份，事务更新 + 正文/附件迁移 + 侧边栏快照两阶段写入，
+  失败按备份回滚 DB 与已迁文件；对外只暴露 `apply_repair_with_restart`（自动关客户端 → 修 → 重启，修复失败也恢复现场）。
+  不改 `session_links.json`（关联表不存 `cwd`）。UI 入口在会话页工具栏（显式选择国内/国际档），**不另建**
+  上游的 `SessionManagerPage`，避免与现有会话组管理页重复。
+- **空间残留深度清理（`session_residual.rs`）**：扫两类——DB 中 `deleted_at > 0` 的软删会话残留产物，与 DB 中
+  完全无记录的孤立产物（正文、`.file-rollback.ndjson`、`<sid>/` 子目录等，按 `<36位UUID>` 或 `<UUID>.*` 识别）。
+  与 `storage.rs` 原有「孤儿正文回收」互补（后者只搬软删会话的正文 jsonl）。
+  **上游执行层是 `remove_file`/`remove_dir_all` 硬删除，本仓库改为移入 `trash/` 正式多文件回收站条目
+  （`kind: "files"` + `meta.json`）**：可在存储管理恢复、受 30 天保留期自动清理。注意：这里写进 `trash/` 的是
+  **符合回收站格式的正式条目**，与 DEVELOPMENT.md「临时暂存目录不得放 `trash/`」并不冲突（那条禁的是无合法
+  `meta.json` 的暂存目录，会被清理器误删）。
+  额外三道安全闸（仅加在公开入口，底层执行函数保持纯逻辑可单测）：① 客户端运行中一律拒绝清理（防新建 jsonl
+  尚未落库被误判孤立）；② 24 小时内仍有修改的孤立产物拒绝清理；③ 执行时重扫确认仍为残留 + 逐路径 canonicalize
+  锚定 `projects/` + 不碰符号链接。UI 文案明确「移出项目目录 ≠ 立即释放磁盘，清空回收站后才释放」。
+- **会话记录三视图（`session_transcript.rs`）**：只读解析成员 jsonl，按真实用户发言切分轮次（工具回显、
+  `<local-command-stdout>` 等不另开新轮），输出「全部（一轮一行）/ 对话 / 改动」三视图与多关键词 AND 会话内查找。
+  用户文本解包 `<user_query>`；注入块按标签区间精确删除（**不用简报脚本的按词过滤**，否则会吃掉紧贴标签的首尾词
+  与代码中的 `<`/`>` 比较符）；失败数按 `status=failed/error` / `output.error` / 文本最后出现的 `Exit Code: N != 0`
+  判定。流式读取封顶 128 MB / 12 万行、单行解析封顶 4 MB、每轮用户/助手文本封顶，坏行容错计数并展示提示。
+- **界面宿主可用性边界**：`session-cwd-repair-dialog.tsx` 与 `session-residual-cleanup-dialog.tsx` 目前
+  按 `api.isDesktop()` 只在桌面版界面开放（避免 WebUI 下调用系统目录选择器插件出错）；后端对应 Tauri 命令与 HTTP POST
+  路由均已就绪并通过契约门禁，WebUI 后续放开弹框即可复用。`session_transcript`（记录视图）与 Token CSV 导出无桌面限制，两端均可用。
+- **上游与外部建议的取舍补充**：
+  - `upstream` remote 已从 404 的 `changexbc` 改指 `zhujinrun/workbuddy-switch`，临时 `zhujinrun` remote 已删除；
+    62 个提交仍不整包 merge（分叉过大），按模块移植（本轮移植 cwd-repair 全系列与残留扫描器）。
+  - Token 统计的热力图（53 周）与缓存命中率本仓库**早已具备**（`TokenStatsPage`），不重复造；本轮补了缺失的明细 CSV 导出。
+  - 业务接口域名已按 `api_base_for(account)` 分派（区分 `www.codebuddy.cn` / `www.workbuddy.cn` / 国际版端点，并校验
+    OAuth token 签发域），不盲改上游 `a55c4d2` 涉及的正常工作接口。
+  - 不加「auth 文件 mtime 外部改动即拒绝切号」闸：客户端自己续期 token 也会改 mtime，加此闸会误伤正常切号。
+    「写前校验身份」已由快照按 uid 命名、写后回读 `account.uid` 校验、凭据归属保护共同覆盖。
+  - 仍未做（明确留作独立专项）：`accounts.json` 整体加密存储（涉及所有读取方与跨机备份导入导出协议）、上游
+    `workbuddy_auth` 原生快照模型与 `736959e`（约 1800 行刷新链重写，与本仓库凭据归属跳过逻辑冲突，需专项对账）、
+    上游 IDE 切号同步明文凭据 `4f35040`（IDE 场景独立模块，本轮未改 IDE 链路）、仅会话关联模式 `436dfc9`。
+
+## 3.14 国内 / 国际双版签到与活动门控（2026-12-27，纳入 1.0.21）
+
+- **能力边界**：`WbVariant::supports_checkin` 对 `Cn` 与 `Ai` 均返回 `true`（前端 `variantSupportsCheckin` 同步放开）。
+  国际版自官方 **5.12.5（2026-12-15）** 起上线签到活动（`yetone/magpie` 源码注释与 5.12.5 官方抓包确认；本仓库此前
+  2026-09-17 因旧接口未开放而硬关）。派猫猫旅行/成长中心（`supports_travel`）仍仅国内版开放。
+- **路径与积分接口分离**：签到使用独立的 `WbVariant::checkin_paths(suffix)` —— 两档位都先走
+  `/v2/billing/meter/<suffix>`（含 `daily-checkin` 与 `checkin-activity-status`），国际版保留 `/billing/meter/<suffix>`
+  作为**仅 HTTP/业务码 404**（`is_route_missing`）才回落的兜底；401/403/业务码/传输错误一律不回落。
+  积分接口 `billing_paths` 不改（国际版余额仍先 `/billing/meter`）。
+- **域名白名单与官方抓包请求头**：`checkin_api_base(account)` 按 `account.domain` 白名单分流——仅精确等于
+  `codebuddy.ai` 或 `*.codebuddy.ai` 才用 `https://www.codebuddy.ai`，其余（含空域、伪装后缀 `codebuddy.ai.evil.com`）
+  一律用 `https://www.workbuddy.ai`，绝不把原始 domain 直接拼进 URL。国际版请求头用 `ai_checkin_headers` 复刻官方桌面抓包
+  （Electron UA、`X-Client-Version: 5.12.5`、`X-Client-Platform: windows`、`X-Client-Product: workbuddy-ai`、每次独立的
+  32 位 hex `X-Request-ID`、`X-Domain`/`X-User-Id`；有 `device_token` 发 `X-Device-Token`，否则按 uid 用 `sha256` 稳定派生
+  `X-Machine-ID`/`X-Session-ID`），不携带 `Origin`/`Referer`/`X-CodeBuddy-Request` 等网页头。国内版请求头与基址逐字不变。
+- **活动状态门控（`active`）**：国际版状态查询 `checkin-activity-status` 解析 `data.active`：`active=false` 或
+  `10001` 命中「未开启/未开放/未开始/已过期/已结束」文案时返回 `{ok:true, active:false, inactive:true}` 且**不带**
+  `todayCheckedIn` 布尔值（前端不会误显「今日未签到」）。`decide_from_status` 对国际版返回 `Inactive` 决策；国际版
+  `statusUnsupported` 一律返回 `Error` 而不像国内版那样盲提交。正常 `active=true` 时返回 `todayCheckedIn` 及可选的
+  `dailyCredit` / `todayCredit` / `streakDays` / `endTime`。
+- **账号资格预检（网络前短路）**：`account_checkin_skip` 在 `ensure_fresh_token` 之前拦截：企业号（`is_enterprise_account`：
+  `enterpriseId` 或 `type ∈ {ultimate, exclusive}`）→ `skipped/enterprise_account`；`$wbEncrypted` 信封 → `skipped/encrypted_envelope`；
+  国际版缺明文 `access_token` → `skipped/missing_token`。`allows_auto_checkin` 同步排除企业号与信封号，且参与托盘待签判定。
+  前端 `SettingsPage` 逐账号开关与 `AccountsPage` 卡片手动签到菜单均对企业号隐藏。
+- **刷新与风控分类（`10001` 按文案三分）**：`skips_refresh_before_retry` 在 `is_unauthorized` 之前短路国际版的
+  业务码（`1001/1002/1003/10001/10085/41000/40901`）与风控（`11140`、`"11-128"`、`request illegal`、`unapproved channel`），
+  防止「活动已过期」里的「过期」字样触发 `is_unauthorized` 白刷 token；真正的 `401`/`40100`/`403` 仍允许一次 token 刷新后重发。
+  `classify_checkin_response` 把 `code=10001` 细分为：已签文案 → `already`；未开启/结束或企业不支持 → `inactive`；
+  「稍后重试/系统繁忙」等瞬时错误 → 普通 `error`（不误判活动关闭，保留后续重试）。
+- **不污染 `todayFailed` 的当日终结状态**：`credit_usage.rs` 把当日日志中任何非 `success/already` 行计为 `todayFailed`。
+  因此 `inactive` 与 `risk_control` **都不写 `auto_checkin_logs.json`**，改写入独立的
+  `~/.wb-switch/checkin-daily-state.json`（结构 `{"date":"YYYY-MM-DD","entries":{"<accountKey>":{"result","ts"}}}`，
+  不含 token/邮箱；`atomic_write` 原子落盘 + 损坏自愈）：`risk_control` 当日立即终结自动签到；`inactive` 在本地 **12:00 前**
+  视为暂定（随 30 分钟恢复周期复核，活动可能当天晚些开放），12:00 起视为当日终结。`run_checkin_cycle` 过滤已终结账号，
+  `all_accounts_checked_in_today`（托盘）把已终结账号视为已处理；**手动入口**（单账号签到、`run_checkin_all`）不读该拦截表，
+  每次实时查询服务端。`inactive` / 风控 `skipped` 也不触发 5 分钟快速重试（`had_errors` 只在 `result=="error"` 时置位）。
 
 ## 4. 安全边界
 

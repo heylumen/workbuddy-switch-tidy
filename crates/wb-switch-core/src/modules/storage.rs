@@ -460,43 +460,10 @@ pub fn restore_from_trash(entry_id: &str) -> Value {
     let Ok(meta) = serde_json::from_str::<Value>(&text) else {
         return json!({ "ok": false, "reason": "回收站元数据损坏" });
     };
-    // 多文件条目（如「已删除会话的正文残留」）：逐条还原到原路径。
     if meta.get("kind").and_then(Value::as_str) == Some("files") {
-        let data_dir = entry_dir.join("data");
-        let mut restored = 0usize;
-        let mut failed: Vec<String> = Vec::new();
-        for item in meta
-            .get("files")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-        {
-            let Some(original) = item.get("originalPath").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(stored) = item.get("stored").and_then(Value::as_str) else {
-                continue;
-            };
-            let target = PathBuf::from(original);
-            if target.exists() {
-                failed.push(format!("{}（原位置已存在）", original));
-                continue;
-            }
-            if let Some(parent) = target.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if fs::rename(data_dir.join(stored), &target).is_ok() {
-                restored += 1;
-            } else {
-                failed.push(original.to_string());
-            }
-        }
-        if restored == 0 && !failed.is_empty() {
-            return json!({ "ok": false, "reason": "恢复失败", "failed": failed });
-        }
-        cleanup_dir(&entry_dir, "删除回收站条目");
-        return json!({ "ok": true, "restored": restored, "failed": failed });
+        return restore_files_entry(&entry_dir);
     }
+
     let Some(original) = meta.get("originalPath").and_then(Value::as_str) else {
         return json!({ "ok": false, "reason": "回收站元数据缺少原始路径" });
     };
@@ -726,6 +693,49 @@ mod tests {
         assert!(original.exists());
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn files_trash_move_and_restore_keeps_unrestored_items_on_partial_conflict() {
+        let root = std::env::temp_dir().join(format!("wb-trash-files-{}", short_id()));
+        let src_dir = root.join("projects").join("ws");
+        fs::create_dir_all(&src_dir).unwrap();
+        let f1 = src_dir.join("a.jsonl");
+        let d1 = src_dir.join("b-dir");
+        fs::create_dir_all(&d1).unwrap();
+        fs::write(&f1, b"body-a").unwrap();
+        fs::write(d1.join("inner.txt"), b"inner").unwrap();
+        let items = vec![(f1.clone(), 6), (d1.clone(), 5)];
+
+        let report = move_files_to_trash(
+            &root.join("store"),
+            "test",
+            "session-residuals",
+            "测试残留",
+            WbVariant::Cn,
+            &items,
+        );
+        assert_eq!(report.moved.len(), 2);
+        assert!(report.failed.is_empty());
+        assert!(!f1.exists() && !d1.exists());
+
+        // 制造 f1 原位置占用：第一次恢复只恢复 d1，f1 留在回收站。
+        fs::write(&f1, b"occupied").unwrap();
+        let first = restore_files_entry(&report.entry_dir);
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["restored"], 1);
+        assert_eq!(first["failed"].as_array().map(Vec::len), Some(1));
+        assert!(report.entry_dir.exists(), "部分未恢复时回收站目录不得删除");
+        assert_eq!(fs::read(&f1).unwrap(), b"occupied");
+
+        // 清除占用后再次恢复：f1 原样回来，回收站目录清空删除。
+        fs::remove_file(&f1).unwrap();
+        let second = restore_files_entry(&report.entry_dir);
+        assert_eq!(second["restored"], 1);
+        assert_eq!(fs::read(&f1).unwrap(), b"body-a");
+        assert_eq!(fs::read(d1.join("inner.txt")).unwrap(), b"inner");
+        assert!(!report.entry_dir.exists());
+        drop(fs::remove_dir_all(&root));
+    }
 }
 
 #[cfg(test)]
@@ -834,6 +844,223 @@ pub fn scan_orphan_bodies(variant: WbVariant) -> Value {
 }
 
 /// 把「已删除会话的正文残留」移入回收站（多文件条目，可整条恢复）。
+/// `kind: "files"` 回收站条目的移动结果：逐项记录已搬走与未搬走的源路径，调用方据此统计成败。
+pub(crate) struct TrashMoveReport {
+    #[cfg(test)]
+    pub(crate) entry_dir: PathBuf,
+    pub(crate) moved: Vec<(PathBuf, u64)>,
+    pub(crate) failed: Vec<(PathBuf, String)>,
+    pub(crate) bytes_moved: u64,
+    pub(crate) meta: Value,
+}
+
+/// 移动文件或目录：同卷优先 `rename`，跨卷或占用回退「复制后删除源」（符号链接不跟随内容）。
+fn move_path_any(source: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            let meta = fs::metadata(source)?;
+            if meta.is_dir() {
+                copy_dir(source, target)?;
+                fs::remove_dir_all(source)
+            } else {
+                fs::copy(source, target)?;
+                fs::remove_file(source)
+            }
+            .map_err(|remove_err| {
+                std::io::Error::new(
+                    remove_err.kind(),
+                    format!("跨卷复制后删除源失败（rename 原因：{rename_err}）：{remove_err}"),
+                )
+            })
+        }
+    }
+}
+
+/// 把一组文件/目录作为一个 `kind: "files"` 多文件条目移入指定 store_root 下的 `trash/`。
+///
+/// 与 `trash_orphan_bodies` 共用同一元数据格式，因此 `restore_from_trash`、回收站列表与
+/// 到期自动清理全部直接生效；目录类条目用 `{index}-dir` 作为存储名（无路径分隔符）。
+pub(crate) fn move_files_to_trash(
+    store_root: &Path,
+    id_prefix: &str,
+    category_id: &str,
+    label: &str,
+    variant: WbVariant,
+    items: &[(PathBuf, u64)],
+) -> TrashMoveReport {
+    let base = store_root.join(TRASH_DIR);
+    let mut id = format!("{id_prefix}-{}-{}", now_ms(), short_id());
+    while base.join(&id).exists() {
+        id = format!("{id_prefix}-{}-{}", now_ms(), short_id());
+    }
+    let entry_dir = base.join(&id);
+    let data_dir = entry_dir.join("data");
+    let mut report = TrashMoveReport {
+        #[cfg(test)]
+        entry_dir: entry_dir.clone(),
+        moved: Vec::new(),
+        failed: Vec::new(),
+        bytes_moved: 0,
+        meta: Value::Null,
+    };
+    if let Err(error) = fs::create_dir_all(&data_dir) {
+        for (path, _) in items {
+            report
+                .failed
+                .push((path.clone(), format!("创建回收站目录失败：{error}")));
+        }
+        return report;
+    }
+    let mut manifest: Vec<Value> = Vec::new();
+    for (index, (path, size)) in items.iter().enumerate() {
+        if !path.exists() {
+            continue;
+        }
+        let is_dir = fs::symlink_metadata(path)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        let stored = if is_dir {
+            format!("{index}-dir")
+        } else {
+            format!("{index}")
+        };
+        match move_path_any(path, &data_dir.join(&stored)) {
+            Ok(()) => {
+                manifest.push(json!({
+                    "originalPath": path.to_string_lossy(),
+                    "bytes": size,
+                    "stored": stored,
+                }));
+                report.moved.push((path.clone(), *size));
+                report.bytes_moved = report.bytes_moved.saturating_add(*size);
+            }
+            Err(error) => report.failed.push((path.clone(), error.to_string())),
+        }
+    }
+    if report.moved.is_empty() {
+        cleanup_dir(&entry_dir, "删除空回收站条目");
+        return report;
+    }
+    let meta = json!({
+        "id": id,
+        "kind": "files",
+        "categoryId": category_id,
+        "label": label,
+        "variant": variant.as_str(),
+        "bytes": report.bytes_moved,
+        "files": manifest,
+        "createdAt": now_ms(),
+    });
+    if let Err(error) = fs::write(
+        entry_dir.join("meta.json"),
+        serde_json::to_string_pretty(&meta).unwrap_or_default(),
+    ) {
+        // 元数据写失败则回滚已搬文件，避免「没有 meta 导致永远无法从界面恢复」的孤儿数据。
+        for item in &manifest {
+            if let (Some(orig), Some(stored)) = (
+                item.get("originalPath").and_then(Value::as_str),
+                item.get("stored").and_then(Value::as_str),
+            ) {
+                drop(move_path_any(&data_dir.join(stored), Path::new(orig)));
+            }
+        }
+        cleanup_dir(&entry_dir, "清理元数据写入失败的回收站条目");
+        report.failed.push((
+            PathBuf::from(label),
+            format!("写入回收站元数据失败，已回滚移动：{error}"),
+        ));
+        report.moved.clear();
+        report.bytes_moved = 0;
+        return report;
+    }
+    report.meta = meta;
+    report
+}
+
+/// 恢复 `kind: "files"` 回收站条目：逐条还原到 `originalPath`。
+///
+/// 安全规则：
+/// - 校验 `stored` 仅为单层文件名（拒绝 `../` 等越界路径）；
+/// - 原位置已存在的项跳过、不覆盖；
+/// - 部分恢复失败时**保留未恢复项的 meta 与数据**，下次还能继续恢复（绝不连带删掉未恢复数据）。
+pub(crate) fn restore_files_entry(entry_dir: &Path) -> Value {
+    let Ok(text) = fs::read_to_string(entry_dir.join("meta.json")) else {
+        return json!({ "ok": false, "reason": "回收站条目不存在" });
+    };
+    let Ok(meta) = serde_json::from_str::<Value>(&text) else {
+        return json!({ "ok": false, "reason": "回收站元数据损坏" });
+    };
+    let data_dir = entry_dir.join("data");
+    let mut restored = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    let mut remaining: Vec<Value> = Vec::new();
+    for item in meta
+        .get("files")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let Some(original) = item.get("originalPath").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(stored) = item.get("stored").and_then(Value::as_str) else {
+            continue;
+        };
+        let safe_stored = !stored.is_empty()
+            && stored != "."
+            && stored != ".."
+            && !stored.contains('/')
+            && !stored.contains('\\');
+        if !safe_stored {
+            failed.push(format!("{original}（存储名非法，已跳过）"));
+            remaining.push(item.clone());
+            continue;
+        }
+        let target = PathBuf::from(original);
+        if target.exists() {
+            failed.push(format!("{original}（原位置已存在）"));
+            remaining.push(item.clone());
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                failed.push(format!("{original}（创建父目录失败：{error}）"));
+                remaining.push(item.clone());
+                continue;
+            }
+        }
+        match move_path_any(&data_dir.join(stored), &target) {
+            Ok(()) => restored += 1,
+            Err(error) => {
+                failed.push(format!("{original}（{error}）"));
+                remaining.push(item.clone());
+            }
+        }
+    }
+    if restored == 0 && !failed.is_empty() {
+        return json!({ "ok": false, "reason": "恢复失败（条目已保留在回收站）", "failed": failed });
+    }
+    if remaining.is_empty() {
+        cleanup_dir(entry_dir, "删除已恢复回收站条目");
+    } else {
+        let remaining_bytes: u64 = remaining
+            .iter()
+            .filter_map(|item| item.get("bytes").and_then(Value::as_u64))
+            .sum();
+        let mut updated = meta.clone();
+        updated["files"] = Value::Array(remaining);
+        updated["bytes"] = json!(remaining_bytes);
+        if let Err(error) = fs::write(
+            entry_dir.join("meta.json"),
+            serde_json::to_string_pretty(&updated).unwrap_or_default(),
+        ) {
+            return json!({ "ok": true, "restored": restored, "failed": failed, "metaWarning": error.to_string() });
+        }
+    }
+    json!({ "ok": true, "restored": restored, "failed": failed })
+}
+
 pub fn trash_orphan_bodies(variant: WbVariant) -> Value {
     if process::is_workbuddy_running(variant) {
         return json!({ "ok": false, "reason": "请先退出客户端，再回收已删除会话的正文" });
@@ -847,49 +1074,28 @@ pub fn trash_orphan_bodies(variant: WbVariant) -> Value {
     if files.is_empty() {
         return json!({ "ok": true, "moved": 0, "bytes": 0, "entry": Value::Null });
     }
-    let id = format!("orphan-{}-{}", now_ms(), short_id());
-    let entry_dir = trash_root(&paths).join(&id);
-    let data_dir = entry_dir.join("data");
-    if let Err(error) = fs::create_dir_all(&data_dir) {
-        return json!({ "ok": false, "reason": format!("创建回收站目录失败：{error}") });
+    let report = move_files_to_trash(
+        &paths.store_root,
+        "orphan",
+        "soft-deleted-bodies",
+        "已删除会话的正文残留",
+        variant,
+        &files,
+    );
+    if report.moved.is_empty() {
+        let reason = report
+            .failed
+            .first()
+            .map(|(_, err)| format!("没有可移动的文件：{err}"))
+            .unwrap_or_else(|| "没有可移动的文件（可能被占用）".to_string());
+        return json!({ "ok": false, "reason": reason });
     }
-    let mut manifest: Vec<Value> = Vec::new();
-    let mut moved = 0usize;
-    let mut bytes = 0u64;
-    for (index, (path, size)) in files.iter().enumerate() {
-        let stored = format!("{index}.jsonl");
-        if fs::rename(path, data_dir.join(&stored)).is_err() {
-            continue;
-        }
-        manifest.push(json!({
-            "originalPath": path.to_string_lossy(),
-            "bytes": size,
-            "stored": stored,
-        }));
-        moved += 1;
-        bytes = bytes.saturating_add(*size);
-    }
-    if moved == 0 {
-        cleanup_dir(&entry_dir, "删除回收站条目");
-        return json!({ "ok": false, "reason": "没有可移动的文件（可能被占用）" });
-    }
-    let meta = json!({
-        "id": id,
-        "kind": "files",
-        "categoryId": "soft-deleted-bodies",
-        "label": "已删除会话的正文残留",
-        "variant": variant.as_str(),
-        "bytes": bytes,
-        "files": manifest,
-        "createdAt": now_ms(),
-    });
-    if let Err(error) = fs::write(
-        entry_dir.join("meta.json"),
-        serde_json::to_string_pretty(&meta).unwrap_or_default(),
-    ) {
-        return json!({ "ok": false, "reason": format!("写入回收站元数据失败：{error}") });
-    }
-    json!({ "ok": true, "moved": moved, "bytes": bytes, "entry": meta })
+    json!({
+        "ok": true,
+        "moved": report.moved.len(),
+        "bytes": report.bytes_moved,
+        "entry": report.meta,
+    })
 }
 
 #[cfg(test)]

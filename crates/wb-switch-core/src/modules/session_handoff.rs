@@ -296,7 +296,7 @@ fn strip_injected(text: &str) -> String {
 }
 
 /// 反转义正文里的 HTML 实体（客户端把内容按 HTML 转义存储）。
-fn unescape_html(text: &str) -> String {
+pub(crate) fn unescape_html(text: &str) -> String {
     text.replace("&quot;", "\"")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -307,7 +307,7 @@ fn unescape_html(text: &str) -> String {
 ///
 /// 实测该客户端把命令结果也记成 user 消息（`command "..." completed with exit code`），
 /// 若不剔除，简报里「最近几轮用户消息」会全是工具日志。
-fn is_tool_echo(text: &str) -> bool {
+pub(crate) fn is_tool_echo(text: &str) -> bool {
     let head = text.trim_start();
     head.starts_with("command \"")
         || head.starts_with("[tool]")

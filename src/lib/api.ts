@@ -171,6 +171,12 @@ const ROUTES: Record<string, Route> = {
   auth_snapshot_seed: { method: "POST", path: "/api/auth/snapshot-seed" },
   storage_orphan_scan: { method: "POST", path: "/api/storage/orphan-scan" },
   storage_orphan_trash: { method: "POST", path: "/api/storage/orphan-trash" },
+  detect_session_cwd_issues: { method: "POST", path: "/api/sessions/cwd-repair/detect" },
+  find_sessions_by_old_cwd: { method: "POST", path: "/api/sessions/cwd-repair/find-by-old-cwd" },
+  apply_session_cwd_repair_with_restart: { method: "POST", path: "/api/sessions/cwd-repair/apply" },
+  scan_session_residuals: { method: "POST", path: "/api/sessions/residual-scan" },
+  clean_session_residuals: { method: "POST", path: "/api/sessions/residual-clean" },
+  get_session_transcript: { method: "POST", path: "/api/sessions/transcript" },
   session_recover_plan: { method: "POST", path: "/api/session/recover-plan" },
   session_recover_execute: { method: "POST", path: "/api/session/recover-execute" },
   session_purge_execute: { method: "POST", path: "/api/session/purge-execute" },
@@ -867,6 +873,10 @@ export function revealAppInFinder(): Promise<void> {
 export async function getCheckinStatus(accountId: string): Promise<{
   ok: boolean;
   todayCheckedIn?: boolean;
+  active?: boolean;
+  inactive?: boolean;
+  dailyCredit?: number;
+  message?: string;
   result?: string;
   reason?: string;
   error?: string;
@@ -980,7 +990,16 @@ export function checkin(accountId: string): Promise<CheckinResult> {
  * 与改造前等价（改造前账号库里只有国内版账号）。
  */
 export function checkinAll(variant?: WbVariant, respectWindow?: boolean): Promise<{
-  accounts: { accountId: string; email: string; result: string; error?: string; inactive?: boolean; reason?: string }[];
+  accounts: {
+    accountId: string;
+    email: string;
+    result: string;
+    error?: string;
+    inactive?: boolean;
+    reason?: string;
+    message?: string;
+    credit?: number | null;
+  }[];
   status?: string;
   reason?: string;
 }> {
@@ -1189,6 +1208,7 @@ export async function getLimits(_days?: number | null): Promise<LimitsLedger> {
         accountUid: account.accountId,
         model: entry.model,
         active: entry.resetAt > now,
+        variant: account.variant ?? null,
       });
     }
   }
@@ -1362,9 +1382,11 @@ export interface TrashEntry {
   categoryId: string;
   label: string;
   variant: string;
-  originalPath: string;
+  originalPath?: string;
   bytes: number;
-  files: number;
+  kind?: string;
+  /** 单目录条目为文件数；`kind:"files"` 多文件条目为逐文件清单。 */
+  files: number | { originalPath: string; stored: string; bytes?: number }[];
   createdAt: number;
 }
 
@@ -1395,6 +1417,8 @@ export function storageRestoreTrash(entryId: string) {
   return call("storage_restore_trash", { entryId }) as Promise<{
     ok: boolean;
     restoredTo?: string;
+    restored?: number;
+    failed?: string[];
     reason?: string;
   }>;
 }
@@ -1929,4 +1953,93 @@ export function divergencePreview(
   maxMessages = 10,
 ): Promise<DivergencePreview> {
   return call("divergence_preview", { groupId, variant, maxMessages });
+}
+
+
+import type {
+  CwdOverride,
+  ResidualCleanResult,
+  ResidualScanReport,
+  SessionCwdCandidate,
+  SessionCwdDetectReport,
+  SessionCwdRepairWithRestartResult,
+  SessionTranscriptReport,
+} from "./types";
+
+/** 会话工作目录修复：只读检测 cwd 与空间目录不一致的会话。 */
+export function detectSessionCwdIssues(
+  variant?: WbVariant,
+  uid?: string | null,
+): Promise<SessionCwdDetectReport> {
+  const trimmed = uid?.trim();
+  return call("detect_session_cwd_issues", {
+    ...variantArgs(variant),
+    ...(trimmed ? { uid: trimmed } : {}),
+  });
+}
+
+/** 会话工作目录修复：按旧目录检索会话（只读）。 */
+export function findSessionsByOldCwd(
+  variant?: WbVariant,
+  oldCwd?: string,
+  uid?: string | null,
+): Promise<SessionCwdCandidate[]> {
+  const trimmed = uid?.trim();
+  return call("find_sessions_by_old_cwd", {
+    ...variantArgs(variant),
+    oldCwd: oldCwd ?? "",
+    ...(trimmed ? { uid: trimmed } : {}),
+  });
+}
+
+/** 会话工作目录修复（带守护）：按需关闭 WorkBuddy → 备份修复 → 重启 WorkBuddy。 */
+export function applySessionCwdRepairWithRestart(
+  variant: WbVariant | undefined,
+  overrides: CwdOverride[],
+  uid?: string | null,
+): Promise<SessionCwdRepairWithRestartResult> {
+  const trimmed = uid?.trim();
+  return call("apply_session_cwd_repair_with_restart", {
+    ...variantArgs(variant),
+    overrides,
+    ...(trimmed ? { uid: trimmed } : {}),
+  });
+}
+
+/** 空间残留扫描：列出软删残留与无数据库记录的孤立产物（只读）。 */
+export function scanSessionResiduals(
+  variant?: WbVariant,
+  uid?: string | null,
+): Promise<ResidualScanReport> {
+  const trimmed = uid?.trim();
+  return call("scan_session_residuals", {
+    ...variantArgs(variant),
+    ...(trimmed ? { uid: trimmed } : {}),
+  });
+}
+
+/** 空间残留清理：把选中残留产物移入工具回收站（可在存储管理恢复）。 */
+export function cleanSessionResiduals(
+  variant: WbVariant | undefined,
+  sessionIds: string[],
+  uid?: string | null,
+): Promise<ResidualCleanResult> {
+  const trimmed = uid?.trim();
+  return call("clean_session_residuals", {
+    ...variantArgs(variant),
+    sessionIds,
+    ...(trimmed ? { uid: trimmed } : {}),
+  });
+}
+
+
+/** 会话正文只读解析：一轮工作一行摘要 + 对话/改动/全部三视图数据。 */
+export function getSessionTranscript(
+  variant?: WbVariant,
+  sessionId?: string,
+): Promise<SessionTranscriptReport> {
+  return call("get_session_transcript", {
+    ...variantArgs(variant),
+    sessionId: sessionId ?? "",
+  });
 }

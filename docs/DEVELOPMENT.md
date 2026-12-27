@@ -4,9 +4,10 @@
 > 不做签名安装包、不做应用内下载安装；更新检查只检测版本并打开发布页。
 > 上游安装版的签名密钥 / `.sig` / updater manifest 流程在本仓库**不使用**，相关脚本仅作历史保留。
 >
-> 当前验证基线（2026-11-22，1.0.17）：core 883 passed / 7 ignored；集成 5；server 15；
-> 前端 9 个测试文件；Tauri crate 无单测。clippy `-D warnings`、`tsc`、`fmt`、`cargo audit`（0 漏洞）、
-> 运行时冒烟全部通过；CodeQL open alerts 0。
+> 当前验证基线（2026-12-27，`1.0.21` 含国际版签到复验实测）：core lib **1071 passed / 8 ignored / 0 failed**；
+> `workbuddy_switch_auth_transaction` 集成 7 passed（另有其余集成测试通过）；server **17**；Tauri crate **34**；
+> 前端 vitest **16 文件 109 passed**。clippy（CI 同款三 crate `--all-targets --no-deps -D warnings`）、`cargo fmt --check`、
+> `tsc`、`vite 7.3.8` build、运行时挂载冒烟、8 项门禁、修复台账（33 修 / 4 留）、PII 全部通过；CodeQL / Dependabot open alerts 0。
 
 ## 环境要求
 
@@ -19,7 +20,7 @@ npm ci                      # 安装前端依赖（CI 同款）
 npm run tauri dev           # 桌面开发模式
 npm run tauri build         # 构建单文件 EXE（产物 target/release/wb-switch-rust.exe）
 
-npm run typecheck           # tsc --noEmit
+npx tsc --noEmit            # 类型检查（package.json 未配 typecheck 别名，直接用 npx tsc）
 npm test                    # 前端单测（vitest）
 npm run build               # tsc + vite build → dist/
 
@@ -35,9 +36,10 @@ cargo audit                 # 依赖漏洞；要求 0 vulnerabilities
 
 ### 只读诊断命令（CLI）
 
-下列命令**只读**：不改数据库、不删文件，可随时中断。`wb-switch` 为 npm 形态入口，
-桌面构建产物同名（`target/release/wb-switch-rust.exe`）。`--variant ai` 切国际版，
-`--json` 输出机器可读报告。
+下列命令默认只读（除明确标注会写的命令外）：不改数据库、不删文件，可随时中断。`wb-switch` 是 **CLI / WebUI 二进制**
+（构建 `wb-switch-server` 包得到 `target/release/wb-switch.exe`），默认无子命令时执行 `serve` 启动 WebUI；
+**`target/release/wb-switch-rust.exe` 是桌面 GUI 程序，不能当 CLI 用**（给它传 `--exe` 冒烟也会挂起，挂载冒烟必须传 `wb-switch.exe`）。
+`--variant ai` 切国际版，`--json` 输出机器可读报告。
 
 > 唯一例外是 `repair-links`：它会**写**三个客户端的关联主表（workbuddy / vscode-ext /
 > codebuddy-ide），只是没有删除动作。它列在这里是因为常用，不代表只读——2026-12-05 审计
@@ -94,6 +96,32 @@ wb-switch link-verdict --group <组id> --source <小成员id前缀> --limit 3   
 # 判定要对整份正文做规范化（实测约 30 MB/s）：默认跳过 > 64 MB 的成员，
 # 需要连完整份一起比时加 --include-big（会慢几十秒/份）
 ```
+
+### 1.0.21 新增的 Tauri / HTTP 接口（无新增 CLI 子命令，走界面操作）
+
+- **目录修复**（Tauri 命令 → HTTP POST 路由，均在 `src/lib/api.ts` `ROUTES` 注册）：
+  - `detect_session_cwd_issues` → `/api/sessions/cwd-repair/detect`（只读检测 `sessions.cwd` 与空间目录集合不一致）
+  - `find_sessions_by_old_cwd` → `/api/sessions/cwd-repair/find-by-old-cwd`（按旧目录检索候选，只读）
+  - `apply_session_cwd_repair_with_restart` → `/api/sessions/cwd-repair/apply`（关闭 WorkBuddy → 备份修复 → 重启）
+- **空间残留清理**：
+  - `scan_session_residuals` → `/api/sessions/residual-scan`（只读扫描软删残留与孤立文件）
+  - `clean_session_residuals` → `/api/sessions/residual-clean`（移入 `~/.wb-switch/trash` 回收站；客户端运行中或 24h 内新孤立产物拒绝）
+- **会话记录三视图**：
+  - `get_session_transcript` → `/api/sessions/transcript`（只读解析一轮工作摘要/对话/改动数据）
+
+以上两个存储治理弹框目前界面只在桌面版开放；后端命令与 HTTP 路由双端一致（由 `check-command-routes.py` 锁定）。
+
+### 1.0.21 国际版签到（无新增命令/路由，复用既有签到接口）
+
+- 国际版自官方 5.12.5（2026-12-15）起有签到活动（实测 5.13.4 活动窗口内 `active=true`、每日 25 积分）。`WbVariant::supports_checkin` 与前端 `variantSupportsCheckin` 对 `ai` 放开；旅行（`supports_travel`）仍仅国内版。
+- 复用既有 `get_checkin_status` / `checkin` / `checkin_all` 命令与 HTTP 路由（命令数仍为 140、HTTP 路由 121）：
+  - 签到路径走 `variant.checkin_paths`（`/v2/billing/meter/...` 优先，国际版仅 404 回落 `/billing/meter/...`），**不要**用积分接口的 `billing_paths`；积分接口路径未改。
+  - 国际版请求基址走 `variant.checkin_api_base`（`codebuddy.ai` 白名单 → `www.codebuddy.ai`，其余 → `www.workbuddy.ai`），请求头用 `ai_checkin_headers`（官方抓包画像）。
+  - `checkin-activity-status` 返回 `active=false`（或 `10001` 未开启文案）时按 `inactive` 处理，不带 `todayCheckedIn`，前端不显示「今日未签到」。
+  - 企业号（`is_enterprise_account`）、`$wbEncrypted` 信封号、国际版缺明文 token 账号在 `ensure_fresh_token` 前跳过（`skipped` + `reason`：`enterprise_account` / `encrypted_envelope` / `missing_token`）。前端 `AccountsPage` 卡片与 `SettingsPage` 逐账号开关对企业号不显示个人签到入口。
+  - `skips_refresh_before_retry` 对国际版业务码与风控码先于 `is_unauthorized` 短路，仅 `401/40100/403` 允许刷新一次；`10001` 按文案区分 `already`（已签到）/ `inactive`（未开放）/ 普通 `error`（稍后重试）。
+  - `inactive` 与风控 `risk_control` **不写 `auto_checkin_logs.json`**（避免被 `credit_usage` 算入 `todayFailed`），记入 `~/.wb-switch/checkin-daily-state.json`（`risk_control` 当日终结，`inactive` 本地 12:00 前暂定复核、12:00 后终结）；自动周期与托盘待签判定参考该文件，手动入口实时查服务端不受其拦截。
+- **测试纪律**：国际版签名单测**禁止发起真实签到/领取请求**。异步单测只调用在网络前必短路的用例（预检企业/信封/缺 token 夹具，故意带过期 `expiresAt` 与假 `refresh_token` 以证明未进刷新）或已持 `CHECKIN_RUNNING` 锁的并发拒绝用例；所有响应分类（`ai_status_from_response`、`classify_checkin_response`、`decide_from_status`、`skips_refresh_before_retry`、`ai_checkin_headers`、`checkin_paths`、`checkin_api_base`、当日状态结算）都做成纯函数断言。
 
 > **界面入口（2026-12-05 起）**：`trim-batch` 的「测算 / 执行 / 回滚」三步已接进
 > 设置页存储管理的「会话正文压缩」面板，日常压缩不必开终端。对应 HTTP
@@ -246,8 +274,11 @@ npm run smoke:exe        # 可选：直接校验可执行文件内嵌的前端�
 
 ## 发布新版本（单文件 EXE）
 
-1. `bash scripts/bump-version.sh <版本>`：同步 package.json / 三个 Cargo.toml / Cargo.lock /
-   tauri.conf.json / README 版本标记，随后 `cargo check` 让 lockfile 落地。
+1. 版本同步（`scripts/bump-version.sh` 依赖 `perl` 且**不改 README**，Windows 无 perl 时用 Python 精确替换）：
+   根 `package.json` 与 `package-lock.json`（根 `version` 与 `packages[""].version`）、`src-tauri/tauri.conf.json`、
+   `npm/package.json`（含 `optionalDependencies` 版本）、`npm/platform/*/package.json`（5 个）、
+   3 个 `Cargo.toml`（`version = "..."`），随后 `cargo check` 让 `Cargo.lock` 三个包版本落地；
+   **手工同步 `README.md`**：第 14 行版本标记 `版本号独立于上游（当前 **X.Y.Z**）`、第 15 行发布状态说明，并在 `## 更新日志` 顶部加 `### vX.Y.Z` 条目。
 2. `python scripts/check-version-consistency.py` 确认 6 处版本与 4 处仓库地址一致。
 3. 构建：`npm run build && cargo build --release -p wb-switch-rust -p wb-switch-server`。
    - 本机偶发 `rustc STATUS_ACCESS_VIOLATION`，重试或 `-j 2` 降并发即可，不是代码问题。
@@ -257,9 +288,11 @@ npm run smoke:exe        # 可选：直接校验可执行文件内嵌的前端�
    - 全部门禁 + `cargo test` 通过。
 5. 归档资产：把 EXE 复制为 `releases/workbuddy-switch-tidy_<版本>.exe`，
    并写 `releases/latest.json`（字段 `version` / `pub_date` / `notes`）。
-6. 打 tag（`v<版本>`）→ 建 Release（正文用 `scripts/release-body.py --check` 校验过的更新日志，
-   首行不得是版本标题）→ 上传 EXE 与 `latest.json`。
-   资产命名含版本、**不带 x64**、label 留空。
+6. 打带注释 tag `v<版本>` → 建 Release → 上传 EXE 与 `latest.json`（**严格只有这 2 个上传资产**）：
+   - **Release 标题 `name` 统一与 tag 一致写 `vX.Y.Z`**（与 tag 完全相同，勿写裸版本号 `X.Y.Z`；页面「On this page」显示的就是 `name`）；
+   - 正文一律用 `python scripts/release-body.py <更新日志.md>` 生成并先过 `--check`（首行是 `##` 小节标题，不带版本一级标题）并过 `check-pii.py`；
+   - 资产命名 `workbuddy-switch-tidy_<版本>.exe` 与 `latest.json`、**不带 x64**、label 留空；`latest.json` 只含 `version` / `pub_date` / `notes` 三字段（`pub_date` 用当时真实时间，`notes` 非空给更新弹窗显示）；
+   - **推荐顺序：建草稿（`draft: true`）→ 传齐 2 个资产 → 再 `PATCH` `draft=false` 并 `make_latest=true` 正式发布**：避免 `release-smoke` 的 `published` 事件抢跑在资产上传前（`release-smoke` 本身有 5 分钟轮询兜底，但草稿顺序更稳）。
 7. 发版后验收（自动）：`.github/workflows/release-smoke.yml` 会
    - 用该 tag 的源码重建前端并跑挂载冒烟（防白屏）；
    - `python scripts/check-release-assets.py --structural --tag <tag> --dir <目录>` 校验资产结构；
@@ -273,7 +306,7 @@ npm run smoke:exe        # 可选：直接校验可执行文件内嵌的前端�
 
 ### npm 版（webui）：**当前未发布，不要直接 publish**
 
-现状（2026-12-12）：本地 `npm/` 已改名 `workbuddy-switch-tidy`，版本随主版本同步到 1.0.20，
+现状（2026-12-27）：本地 `npm/` 已改名 `workbuddy-switch-tidy`，版本随主版本同步到 1.0.21，
 但**从未发布到 npm**。npm 上的 `workbuddy-switch` 属于上游（最新 0.1.62，维护者非本仓库），
 按旧文档 `npm publish` 会因无发布权失败，或在有权限时把 1.0.12 推上去覆盖上游包名。
 
@@ -338,3 +371,20 @@ npm/                 # npm 包：package.json + bin + scripts/install.js
    空间不降反升；等会话结束后再清，并预期句柄释放滞后。
 6. 跨档组里成员各属不同档位：解析成员正文一律用 `session_link::member_variant`，
    封装在 `storage_dedupe::member_paths`（注入临时数据根的单测不会被切走）。
+
+
+## 测试夹具与门禁常见坑（2026-12-27 实测）
+
+1. **Safe Live Sync 锚点**：`write_account_to_auth_file` 拒绝向不存在的客户端安装锚点目录写文件
+   （legacy 看 `CodeBuddyExtension` 目录、5.13+ 看数据根目录是否存在）。子进程/隔离 `HOME` 测试夹具
+   必须显式 `create_dir_all` 该锚点，否则 Linux CI 会失败（本地 Windows 因目录结构不同可能侥幸通过）。
+2. **测试口令别靠 PID 凑长度**：`{tag}-{pid}` 在 PID 只有 1~3 位（Windows 低 PID、Docker 容器常见 PID 1/23）
+   时总长不足 8 位，会随机撞「口令至少 8 位」。测试口令一律用固定长字符串前缀。
+3. **门禁必须在仓库根目录执行**：`check-repair-ledger.py` 默认找相对路径 `docs/repair-ledger-*.md`，
+   并用当前目录跑 `git cat-file` / `git merge-base`；在非 git 目录跑会把全部提交误报成「不存在」。
+   台账 Fixed 行提交号写 `` `SQUASHED` `` 可豁免压缩历史溯源；其他提交号必须存在且是 HEAD 祖先。
+4. **trash/ 只放正式回收站条目**：`trash/<id>/meta.json` + `data/` 且格式被 `storage` 模块识别
+   （单目录或 `kind: "files"` 多文件清单）才会被正确恢复与过期清理；任何临时中转目录仍禁止放 `trash/`。
+5. **上游追踪**：`git fetch upstream` 即拉取活跃维护线 `zhujinrun/workbuddy-switch`（v0.1.63+）；
+   原 `changexbc/workbuddy-switch` 已 404，不整包 merge，新模块优先放独立文件并在 `modules/mod.rs` 注册
+   （避开 `session.rs` 行数棘轮）。

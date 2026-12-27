@@ -289,15 +289,40 @@ pub fn list_auth_snapshots(variant: WbVariant) -> Vec<AuthSnapshotInfo> {
 ///
 /// `Ok(true)` 表示更新了；`Ok(false)` 表示无需更新（没快照或内容一致）。
 pub fn refresh_current_snapshot() -> Result<bool, String> {
-    let found = [WbVariant::Cn, WbVariant::Ai]
+    // 两个档位都要处理：国内版与国际版同时登录时，只处理第一个会让另一档的快照永远不保鲜
+    // （国际版尤其容易中招，因为国内版通常也在登录状态）。
+    let dir = auth_snapshot_dir();
+    let sources: Vec<(PathBuf, PathBuf, WbVariant)> = [WbVariant::Cn, WbVariant::Ai]
         .into_iter()
-        .find_map(|variant| current_account_uid(variant).map(|uid| (variant, uid)));
-    let Some((variant, uid)) = found else {
-        return Ok(false);
-    };
-    let live = variant.auth_file_path();
-    let snapshot = auth_snapshot_path(variant, &uid);
-    refresh_snapshot_at(&live, &snapshot)
+        .map(|variant| (variant.auth_file_path(), dir.clone(), variant))
+        .collect();
+    refresh_current_snapshots_for(&sources)
+}
+
+/// 逐档位保鲜（可注入路径）：每个「已登录且已有快照」的档位都同步成最新字节。
+pub(crate) fn refresh_current_snapshots_for(
+    sources: &[(PathBuf, PathBuf, WbVariant)],
+) -> Result<bool, String> {
+    let mut updated = false;
+    for (live, dir, variant) in sources {
+        let Some(uid) = auth_uid_from_path(live) else {
+            continue;
+        };
+        let snapshot = snapshot_path_in(dir, *variant, &uid);
+        updated |= refresh_snapshot_at(live, &snapshot)?;
+    }
+    Ok(updated)
+}
+
+/// 从指定登录态文件读当前账号 uid（读不到返回 None）。
+fn auth_uid_from_path(live: &Path) -> Option<String> {
+    read_auth_file_at(live)?
+        .get("account")?
+        .get("uid")?
+        .as_str()
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty())
+        .map(str::to_string)
 }
 
 /// [`refresh_current_snapshot`] 的可注入版本：单测注入活动文件与快照路径。
@@ -323,16 +348,31 @@ pub(crate) fn refresh_snapshot_at(live: &Path, snapshot: &Path) -> Result<bool, 
 /// 后台循环发现「这个 uid 没有快照」就顺手存一份。已有快照时走
 /// [`refresh_current_snapshot`] 保鲜，两者合起来快照始终可用。
 pub fn capture_auth_snapshot_if_missing() -> Result<bool, String> {
-    let found = [WbVariant::Cn, WbVariant::Ai]
+    // 同上：逐档位检查，不能「找到一个就 return」——否则只登录国际版或两档同时登录时，
+    // 总有一档的「缺快照自动采集」被跳过。
+    let dir = auth_snapshot_dir();
+    let sources: Vec<(PathBuf, PathBuf, WbVariant)> = [WbVariant::Cn, WbVariant::Ai]
         .into_iter()
-        .find_map(|variant| current_account_uid(variant).map(|uid| (variant, uid)));
-    let Some((variant, uid)) = found else {
-        return Ok(false);
-    };
-    if auth_snapshot_path(variant, &uid).is_file() {
-        return Ok(false);
+        .map(|variant| (variant.auth_file_path(), dir.clone(), variant))
+        .collect();
+    capture_missing_snapshots_for(&sources)
+}
+
+/// 逐档位补齐缺失快照（可注入路径）：某档已登录且没有该 uid 的快照时采集一次。
+pub(crate) fn capture_missing_snapshots_for(
+    sources: &[(PathBuf, PathBuf, WbVariant)],
+) -> Result<bool, String> {
+    let mut captured = false;
+    for (live, dir, variant) in sources {
+        let Some(uid) = auth_uid_from_path(live) else {
+            continue;
+        };
+        if snapshot_path_in(dir, *variant, &uid).is_file() {
+            continue;
+        }
+        captured |= capture_auth_snapshot_at(live, dir, *variant, Some(&uid))?.is_some();
     }
-    Ok(capture_auth_snapshot(variant)?.is_some())
+    Ok(captured)
 }
 
 /// 快照总览：给界面用的一份完整状态（客户端是否加密、当前账号、哪些有快照）。
@@ -643,8 +683,13 @@ pub fn wait_current_uid(variant: WbVariant, uid: &str, timeout_ms: u64) -> Resul
 /// 合并当前登录态与本机保存的目标快照。
 ///
 /// 只替换身份相关的 `account` / `auth`，保留当前文件里的本机字段（设备、路由、
-/// 窗口状态等）；`accounts` / `allAccounts` 只保留目标账号，避免客户端启动时
-/// 从旧账号列表恢复上一个登录身份。
+/// 窗口状态等）；`accounts` / `allAccounts` **保留本机已登录的多个账号**（客户端
+/// 的多账号列表就读这两个数组），只把 `lastLogin` 重新标到目标账号上——这样客户端
+/// 启动后当前身份仍是目标账号，而其它已登录账号不会从列表里消失。
+///
+/// 为什么不再「只保留目标账号」：1.0.20 曾把两个数组过滤成仅剩目标 uid，结果切换一次
+/// 之后客户端的多账号列表就只剩当前账号（「已登录两个账号只显示第一个」）。真正的
+/// 当前身份判据是 `account` 字段与 `lastLogin` 标记，不靠删列表。
 ///
 /// 不解析、不改写 `$wbEncrypted` 信封：信封值原样从目标快照搬到结果里。
 pub(crate) fn merge_auth_documents(
@@ -675,24 +720,51 @@ pub(crate) fn merge_auth_documents(
     let mut root = current.as_object().cloned().unwrap_or_default();
     root.insert("account".to_string(), account.clone());
     root.insert("auth".to_string(), auth);
-    // 目标账号的旧快照可能包含其他账号；客户端会从这两个数组里恢复 lastLogin。
-    // 只保留目标 uid，避免旧身份在启动时被找回。
+    // 账号列表合并：current（客户端此刻的列表，含全部已登录账号）∪ target 快照 ∪ target 自身。
+    // 去重按 uid；同一 uid 优先用 current 里的条目（它最新），没有时用 target 快照的、
+    // 再没有就用目标 account 对象补一份。最后把 lastLogin 只标在目标 uid 上。
     for field in ["accounts", "allAccounts"] {
-        let Some(items) = target_object.get(field).and_then(Value::as_array) else {
-            continue;
-        };
-        let mut kept: Vec<Value> = Vec::new();
-        for item in items {
-            if item.get("uid").and_then(Value::as_str) == Some(uid)
-                && !kept.iter().any(|existing| existing == item)
-            {
-                kept.push(item.clone());
+        let current_items = current
+            .get(field)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let target_items = target_object
+            .get(field)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut merged: Vec<Value> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for item in current_items.iter().chain(target_items.iter()) {
+            let Some(item_uid) = item.get("uid").and_then(Value::as_str) else {
+                continue;
+            };
+            if item_uid.is_empty() || !seen.insert(item_uid.to_string()) {
+                continue;
+            }
+            let mut normalized = item.clone();
+            if let Some(obj) = normalized.as_object_mut() {
+                obj.insert("lastLogin".to_string(), Value::Bool(item_uid == uid));
+            }
+            merged.push(normalized);
+        }
+        if !seen.contains(uid) {
+            let mut self_entry = account.as_object().cloned().unwrap_or_default();
+            self_entry.insert("lastLogin".to_string(), Value::Bool(true));
+            merged.insert(0, Value::Object(self_entry));
+        }
+        // 目标排最前，其余保持原顺序：无论客户端按位置还是按 lastLogin 选，都先命中目标。
+        if let Some(pos) = merged
+            .iter()
+            .position(|item| item.get("uid").and_then(Value::as_str) == Some(uid))
+        {
+            if pos > 0 {
+                let target_entry = merged.remove(pos);
+                merged.insert(0, target_entry);
             }
         }
-        if kept.is_empty() {
-            kept.push(account.clone());
-        }
-        root.insert(field.to_string(), Value::Array(kept));
+        root.insert(field.to_string(), Value::Array(merged));
     }
     Ok(Value::Object(root))
 }
@@ -1247,22 +1319,26 @@ mod tests {
         );
         assert_eq!(written["machineId"], "local-machine", "本机字段必须保留");
         assert_eq!(written["window"]["width"], 1200);
-        assert!(
-            written["accounts"]
-                .as_array()
-                .unwrap()
+        // 多账号列表必须保留：客户端的多账号显示就读这两个数组，过滤成只剩一个会让
+        // 「已登录两个账号」变成只显示一个。目标账号排第一且只它 lastLogin=true。
+        for field in ["accounts", "allAccounts"] {
+            let list = written[field].as_array().unwrap();
+            let uids: Vec<&str> = list
                 .iter()
-                .all(|item| item["uid"] == "uid-a"),
-            "旧账号不能留在 accounts 里"
-        );
-        assert!(
-            written["allAccounts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|item| item["uid"] == "uid-a"),
-            "旧账号不能留在 allAccounts 里"
-        );
+                .map(|item| item["uid"].as_str().unwrap())
+                .collect();
+            assert_eq!(uids, vec!["uid-a", "uid-old"], "{field}: {uids:?}");
+            assert_eq!(
+                list[0]["lastLogin"],
+                json!(true),
+                "{field} 目标必须是 lastLogin"
+            );
+            assert_eq!(
+                list[1]["lastLogin"],
+                json!(false),
+                "{field} 其它账号不能是 lastLogin"
+            );
+        }
 
         // uid 对不上必须拒绝（防止把 A 的快照当成 B 写进去）。
         let error =
@@ -1281,6 +1357,123 @@ mod tests {
         })));
         assert!(!auth_value_is_encrypted(&json!({"auth": {}})));
         assert!(!auth_value_is_encrypted(&json!({})));
+    }
+
+    /// 连续切换多个账号：每次只移动 lastLogin，已登录的账号列表不能丢。
+    #[test]
+    fn merge_preserves_multi_account_list_across_switches() {
+        let current = json!({
+            "account": {"uid": "uid-b", "lastLogin": true},
+            "auth": {"accessToken": "b"},
+            "accounts": [
+                {"uid": "uid-b", "lastLogin": true},
+                {"uid": "uid-c", "lastLogin": false},
+                {"uid": "uid-a", "lastLogin": false}
+            ],
+            "allAccounts": [
+                {"uid": "uid-b", "lastLogin": true},
+                {"uid": "uid-c", "lastLogin": false},
+                {"uid": "uid-a", "lastLogin": false}
+            ]
+        });
+        let target = json!({
+            "account": {"uid": "uid-a", "lastLogin": true},
+            "auth": {"accessToken": {"$wbEncrypted": 1, "envelope": "a"}},
+            "accounts": [{"uid": "uid-a", "lastLogin": true}],
+            "allAccounts": [{"uid": "uid-a", "lastLogin": true}]
+        });
+        let merged = merge_auth_documents(&current, &target, "uid-a").unwrap();
+        for field in ["accounts", "allAccounts"] {
+            let list = merged[field].as_array().unwrap();
+            let uids: Vec<&str> = list.iter().map(|x| x["uid"].as_str().unwrap()).collect();
+            assert_eq!(uids.len(), 3, "{field} 不能丢账号：{uids:?}");
+            assert_eq!(uids[0], "uid-a", "{field} 目标排第一");
+            assert_eq!(list[0]["lastLogin"], json!(true));
+            for item in &list[1..] {
+                assert_eq!(
+                    item["lastLogin"],
+                    json!(false),
+                    "{field} 其它账号不能标 lastLogin"
+                );
+            }
+        }
+        assert_eq!(merged["account"]["uid"], "uid-a");
+        assert_eq!(merged["auth"]["accessToken"]["$wbEncrypted"], json!(1));
+
+        // 再切回 uid-b：列表仍是 3 个，lastLogin 只跟着当前身份走。
+        let target_b = json!({
+            "account": {"uid": "uid-b", "lastLogin": true},
+            "auth": {"accessToken": {"$wbEncrypted": 1, "envelope": "b"}},
+            "accounts": [{"uid": "uid-b", "lastLogin": true}],
+            "allAccounts": [{"uid": "uid-b", "lastLogin": true}]
+        });
+        let back = merge_auth_documents(&merged, &target_b, "uid-b").unwrap();
+        let uids: Vec<&str> = back["allAccounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["uid"].as_str().unwrap())
+            .collect();
+        assert_eq!(uids.len(), 3, "切回后仍保留全部账号：{uids:?}");
+        assert_eq!(uids[0], "uid-b");
+        let last_logins: Vec<&str> = back["allAccounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["lastLogin"] == json!(true))
+            .map(|x| x["uid"].as_str().unwrap())
+            .collect();
+        assert_eq!(last_logins, vec!["uid-b"], "只有当前身份 lastLogin=true");
+    }
+
+    /// 国内版与国际版同时登录：两档都快照采集 / 保鲜（不能只处理第一个档位）。
+    #[test]
+    fn snapshot_loops_cover_both_variants() {
+        let dir = TempAuthDir::new();
+        let snap_dir = dir.0.join("snapshots");
+        let cn_live = dir.auth_path(WbVariant::Cn);
+        let ai_live = dir.auth_path(WbVariant::Ai);
+        std::fs::write(
+            &cn_live,
+            r#"{"account":{"uid":"uid-cn"},"auth":{"accessToken":"cn-1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &ai_live,
+            r#"{"account":{"uid":"uid-ai"},"auth":{"accessToken":"ai-1"}}"#,
+        )
+        .unwrap();
+        let sources = vec![
+            (cn_live.clone(), snap_dir.clone(), WbVariant::Cn),
+            (ai_live.clone(), snap_dir.clone(), WbVariant::Ai),
+        ];
+
+        // 采集：两档的快照都要生成。
+        assert!(capture_missing_snapshots_for(&sources).unwrap());
+        assert!(snap_dir.join("cn-uid-cn.info").is_file(), "国内版快照");
+        assert!(snap_dir.join("ai-uid-ai.info").is_file(), "国际版快照");
+
+        // 保鲜：两档的 live 都变了 → 两份快照都要同步；再跑一次应无事可做。
+        std::fs::write(
+            &cn_live,
+            r#"{"account":{"uid":"uid-cn"},"auth":{"accessToken":"cn-2"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &ai_live,
+            r#"{"account":{"uid":"uid-ai"},"auth":{"accessToken":"ai-2"}}"#,
+        )
+        .unwrap();
+        assert!(refresh_current_snapshots_for(&sources).unwrap());
+        assert_eq!(
+            std::fs::read(snap_dir.join("ai-uid-ai.info")).unwrap(),
+            std::fs::read(&ai_live).unwrap(),
+            "国际版快照必须跟上最新字节"
+        );
+        assert!(
+            !refresh_current_snapshots_for(&sources).unwrap(),
+            "已一致时不再写"
+        );
     }
 
     /// 快照保鲜：客户端续期后，活动文件与快照必须收敛到同一份字节。

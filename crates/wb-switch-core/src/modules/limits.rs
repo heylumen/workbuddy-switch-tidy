@@ -1227,6 +1227,18 @@ fn build_payload(resolved: Vec<Resolved>, scanned_at: i64) -> Value {
             .or_default()
             .push(item);
     }
+    // 档位区分：同一账号库同时有国内版与国际版账号，台账必须能按档位区分
+    // （前端表格显示档位徽标 / 按档位筛选）。accountId 是账号记录的唯一 id，
+    // 从账号库查它属于哪个档位；查不到就不带该字段（向后兼容）。
+    let variant_by_account: std::collections::HashMap<String, String> = account::load_accounts()
+        .iter()
+        .filter_map(|acc| {
+            Some((
+                account::get_str(acc, "id")?,
+                account::variant_of(acc).as_str().to_string(),
+            ))
+        })
+        .collect();
     let accounts: Vec<Value> = by_account
         .into_iter()
         .map(|(account_id, mut items)| {
@@ -1243,7 +1255,11 @@ fn build_payload(resolved: Vec<Resolved>, scanned_at: i64) -> Value {
                     })
                 })
                 .collect();
-            json!({ "accountId": account_id, "limited": limited })
+            let mut entry = json!({ "accountId": account_id, "limited": limited });
+            if let Some(variant) = variant_by_account.get(&account_id) {
+                entry["variant"] = json!(variant);
+            }
+            entry
         })
         .collect();
     json!({

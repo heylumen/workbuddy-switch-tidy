@@ -33,6 +33,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { TimePicker } from "@/components/ui/time-picker";
 import { displayName } from "@/lib/account-display";
+import { resolveMissingSnapshotEntries, snapshotAccountLabel } from "@/lib/snapshot-overview";
 import * as api from "@/lib/api";
 import { canPersistErrorLog } from "@/lib/error-report";
 import { setSessionsNavEnabled, useSessionsNavEnabled } from "@/lib/nav-prefs";
@@ -552,14 +553,24 @@ function AutoCheckinCard() {
       const ok = res.accounts.filter((a) => a.result === "success").length;
       const already = res.accounts.filter((a) => a.result === "already").length;
       const err = res.accounts.filter((a) => a.result === "error").length;
+      const inactive = res.accounts.filter(
+        (a) => a.result === "inactive" || a.inactive === true,
+      ).length;
       const skipped = res.accounts.filter(
         (a) => a.result === "skipped" && a.reason === "auto_checkin_disabled",
       ).length;
+      const skippedOther = res.accounts.filter(
+        (a) => a.result === "skipped" && a.reason !== "auto_checkin_disabled",
+      ).length;
       const detail = res.accounts
-        .filter((a) => a.result === "error")
-        .map((a) => `${a.email}（${a.error}）`)
+        .filter(
+          (a) =>
+            a.result === "error" ||
+            (a.result === "skipped" && a.reason !== "auto_checkin_disabled"),
+        )
+        .map((a) => `${a.email}（${a.error || a.message || a.reason || "已跳过"}）`)
         .join("；");
-      const text = `签到完成：成功 ${ok}，已签 ${already}，失败 ${err}，已忽略 ${skipped} 个关闭自动签到的账号${detail ? `。${detail}` : ""}`;
+      const text = `签到完成：成功 ${ok}，已签 ${already}，失败 ${err}，活动未开放 ${inactive}，已忽略 ${skipped} 个关闭自动签到的账号${skippedOther > 0 ? `，${skippedOther} 个因企业号/凭据限制/风控跳过` : ""}${detail ? `。${detail}` : ""}`;
       const allFailed = res.accounts.length > 0 && err === res.accounts.length;
       const allSkippedOrUnavailable =
         res.accounts.length === 0 || (ok === 0 && already === 0 && err === 0);
@@ -605,8 +616,10 @@ function AutoCheckinCard() {
     });
   }
 
-  /** 逐账号开关只列出支持签到的档位（国际版签到接口未开放）。 */
-  const checkinAccounts = accounts.filter((account) => variantSupportsCheckin(accountVariant(account)));
+  /** 逐账号开关列出支持签到的个人账号（国内/国际均支持；企业账号无个人签到不列出）。 */
+  const checkinAccounts = accounts.filter(
+    (account) => variantSupportsCheckin(accountVariant(account)) && !account.isEnterprise,
+  );
   const excludedIds = new Set(cfg?.excluded_account_ids ?? []);
   const windowIssue = cfg ? checkinWindowIssue(cfg.checkin_start, cfg.checkin_end) : null;
 
@@ -2128,6 +2141,7 @@ function StorageCard() {
 function AuthSnapshotCard() {
   const [variant, setVariant] = useState<"cn" | "ai">("cn");
   const [report, setReport] = useState<api.AuthSnapshotReport | null>(null);
+  const [accounts, setAccounts] = useState<AccountMeta[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -2138,6 +2152,11 @@ function AuthSnapshotCard() {
         .authSnapshotStatus(target)
         .then(setReport)
         .catch((e) => setError(api.asError(e)));
+      // 读取账号库用于把缺快照 uid 显示为账号名；失败时降级为短 uid，不阻断报告本身。
+      api
+        .getAccounts()
+        .then((res) => setAccounts(res.accounts))
+        .catch(() => setAccounts([]));
     },
     [],
   );
@@ -2236,9 +2255,13 @@ function AuthSnapshotCard() {
                 <div className="mt-2 space-y-1">
                   {report.snapshots.map((snap) => {
                     const stale = snap.modifiedAt > 0 && Date.now() - snap.modifiedAt > dayAgo;
+                    const ownerLabel = snapshotAccountLabel(snap.uid, accounts, variant);
                     return (
                       <div key={snap.path} className="flex flex-wrap items-center gap-2 rounded-md border px-2 py-1">
-                        <span className="font-mono text-[11px]">{shortUid(snap.uid)}</span>
+                        <span className="text-xs font-medium">{ownerLabel ?? shortUid(snap.uid)}</span>
+                        {ownerLabel && (
+                          <span className="font-mono text-[11px] text-muted-foreground">{shortUid(snap.uid)}</span>
+                        )}
                         {snap.isCurrent && (
                           <Badge variant="outline" className="border-emerald-500/40 text-emerald-700 dark:text-emerald-400">
                             当前
@@ -2258,10 +2281,20 @@ function AuthSnapshotCard() {
                 </div>
               )}
               {report.missing.length > 0 && (
-                <p className="mt-2 break-all text-[11px] text-muted-foreground">
-                  仍需登录一次（{report.missing.length} 个）：
-                  {report.missing.map((uid) => shortUid(uid)).join("、")}
-                </p>
+                <div className="mt-2 space-y-1">
+                  <p className="text-xs font-medium text-muted-foreground">
+                    仍需登录一次采集快照（{report.missing.length} 个）：
+                  </p>
+                  {resolveMissingSnapshotEntries(report.missing, accounts, variant).map((item) => (
+                    <div key={item.uid} className="flex flex-wrap items-center gap-2 rounded-md border px-2 py-1">
+                      <span className="text-xs font-medium">{item.label}</span>
+                      <span className="font-mono text-[11px] text-muted-foreground">{item.shortUid}</span>
+                      <Badge variant="outline" className="border-amber-500/40 text-amber-700 dark:text-amber-400">
+                        缺快照
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
               )}
               <p className="mt-2 text-[11px] text-muted-foreground">{report.advice}</p>
               <p className="mt-1 text-[11px] text-muted-foreground">

@@ -216,6 +216,55 @@ impl WbVariant {
         }
     }
 
+    /// 签到接口路径候选（`suffix` 形如 `"/daily-checkin"`、`"/checkin-activity-status"`）。
+    ///
+    /// 与积分接口 `billing_paths` 分开：积分在国际版先走无前缀 `/billing/meter/...`，
+    /// 但官方 5.12.5 签到抓包与 5.13.x 实测确认签到主路径是 **`/v2/billing/meter/...`**；
+    /// 国际版把无前缀 `/billing/meter/...` 留作 **仅 404** 时的兜底候选。
+    pub fn checkin_paths(self, suffix: &str) -> Vec<String> {
+        match self {
+            Self::Cn => vec![format!("{CHECKIN_API_PREFIX}{suffix}")],
+            Self::Ai => vec![
+                format!("{CHECKIN_API_PREFIX}{suffix}"),
+                format!("{AI_BILLING_PREFIX}{suffix}"),
+            ],
+        }
+    }
+
+    /// 签到请求的 API 基址（按账号 `domain` 白名单映射，绝不直接拼接原始 domain）。
+    ///
+    /// 国际版存在 `workbuddy.ai` 与 `codebuddy.ai` 两个产品域：只有精确等于或为
+    /// `codebuddy.ai` 子域时才用 `https://www.codebuddy.ai`，其余（含空域、
+    /// `workbuddy.ai` 子域及任何伪装后缀如 `codebuddy.ai.evil.com`）一律回落
+    /// `https://www.workbuddy.ai`，防止凭据被诱导发往攻击者主机。
+    pub fn checkin_api_base(self, account: &Value) -> String {
+        match self {
+            Self::Cn => self.api_endpoint().to_string(),
+            Self::Ai => {
+                let raw = account
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let no_scheme = raw
+                    .strip_prefix("https://")
+                    .or_else(|| raw.strip_prefix("http://"))
+                    .unwrap_or(&raw);
+                let host = no_scheme
+                    .split(['/', ':', '?', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('.');
+                if host == "codebuddy.ai" || host.ends_with(".codebuddy.ai") {
+                    "https://www.codebuddy.ai".to_string()
+                } else {
+                    AI_API_ENDPOINT.to_string()
+                }
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // 本地
     // -----------------------------------------------------------------------
@@ -343,12 +392,13 @@ impl WbVariant {
 
     /// 该档位是否支持签到，**同时门控请求与待签到集合**。
     ///
-    /// 国际版没有签到接口：签到链路（自动周期、一键签到、单账号）在发起任何请求前
-    /// 一律跳过国际版账号（见 `checkin::checkin_account`）。它们因此永不产生签到
-    /// 日志，也不计入「今天是否全部已签到」的待签到集合，否则托盘会一直显示
-    /// 「可签到」（见 `checkin::accounts_checked_in_today`）。
+    /// 国内版一直支持；国际版自官方 5.12.5（2026-12-15）起上线签到活动，走
+    /// `/v2/billing/meter/daily-checkin`（每日积分以活动配置为准，实测 25 积分），
+    /// 活动是否开启由 `checkin-activity-status` 的 `active` 与账号资格决定。
+    /// 企业号、加密信封号等不具备个人签到条件的账号在 `checkin` 模块按账号粒度跳过，
+    /// 不计入「今天是否全部已签到」的待签到集合（见 `checkin::allows_auto_checkin`）。
     pub fn supports_checkin(self) -> bool {
-        matches!(self, Self::Cn)
+        matches!(self, Self::Cn | Self::Ai)
     }
 
     /// 是否支持切换时复制会话（能力探测，见 `session::session_copy_supported_at`）。
@@ -559,9 +609,62 @@ mod tests {
     fn capability_declarations() {
         assert!(WbVariant::Cn.supports_travel());
         assert!(!WbVariant::Ai.supports_travel());
-        // 国际版无签到接口：既不参与签到请求，也不参与「今天是否全部已签到」判定。
+        // 国际版自 5.12.5 起有签到活动；旅行（成长中心）仍仅国内版。
         assert!(WbVariant::Cn.supports_checkin());
-        assert!(!WbVariant::Ai.supports_checkin());
+        assert!(WbVariant::Ai.supports_checkin());
+    }
+
+    #[test]
+    fn checkin_paths_are_v2_first_and_base_url_uses_whitelist() {
+        assert_eq!(
+            WbVariant::Cn.checkin_paths("/daily-checkin"),
+            vec!["/v2/billing/meter/daily-checkin"]
+        );
+        assert_eq!(
+            WbVariant::Ai.checkin_paths("/daily-checkin"),
+            vec![
+                "/v2/billing/meter/daily-checkin",
+                "/billing/meter/daily-checkin"
+            ]
+        );
+        assert_eq!(
+            WbVariant::Ai.checkin_paths("/checkin-activity-status"),
+            vec![
+                "/v2/billing/meter/checkin-activity-status",
+                "/billing/meter/checkin-activity-status"
+            ]
+        );
+        // 积分接口 billing_paths 不受签到路径影响：国际版仍先走无前缀。
+        assert_eq!(
+            WbVariant::Ai.billing_paths("/v2/billing/meter/daily-checkin"),
+            vec![
+                "/billing/meter/daily-checkin",
+                "/v2/billing/meter/daily-checkin"
+            ]
+        );
+
+        for (domain, expected) in [
+            ("www.workbuddy.ai", "https://www.workbuddy.ai"),
+            ("workbuddy.ai", "https://www.workbuddy.ai"),
+            ("www.codebuddy.ai", "https://www.codebuddy.ai"),
+            ("codebuddy.ai", "https://www.codebuddy.ai"),
+            (" API.CODEBUDDY.AI ", "https://www.codebuddy.ai"),
+            ("https://www.codebuddy.ai/", "https://www.codebuddy.ai"),
+            ("", "https://www.workbuddy.ai"),
+            ("codebuddy.ai.evil.com", "https://www.workbuddy.ai"),
+            ("evilcodebuddy.ai", "https://www.workbuddy.ai"),
+            ("evil.com/?x=codebuddy.ai", "https://www.workbuddy.ai"),
+        ] {
+            assert_eq!(
+                WbVariant::Ai.checkin_api_base(&json!({"domain": domain})),
+                expected,
+                "domain={domain}"
+            );
+        }
+        assert_eq!(
+            WbVariant::Cn.checkin_api_base(&json!({"domain": "www.codebuddy.ai"})),
+            WbVariant::Cn.api_endpoint()
+        );
     }
 
     #[test]

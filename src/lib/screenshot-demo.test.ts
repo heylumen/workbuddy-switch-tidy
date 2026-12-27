@@ -56,6 +56,18 @@ describe("企业版 demo 数据", () => {
     expect(payload.accounts.find((row) => row.id === "demo-account-a")?.isEnterprise).toBeUndefined();
   });
 
+  it("国际版个人号纳入签到演示统计，企业号不计入个人签到", () => {
+    const stats = screenshotDemoResponse("get_credit_statistics") as CreditStatistics;
+    const byId = new Map(stats.accounts.map((row) => [row.accountId, row]));
+    expect(byId.get("demo-account-ai-a")?.checkedInToday).toBe(true);
+    expect(byId.get("demo-account-ai-b")?.checkedInToday).toBe(true);
+    expect(byId.get("demo-account-c")?.checkedInToday).toBeNull();
+    expect(byId.get("demo-account-d")?.checkedInToday).toBeNull();
+    expect(stats.summary.todayCheckedInAccounts).toBe(4);
+    expect(stats.summary.todaySuccess).toBe(3);
+    expect(stats.summary.todayAlready).toBe(1);
+  });
+
   it("Token 明细命令有 demo 分支，不会抛缺少只读数据", () => {
     const result = screenshotDemoResponse("get_token_requests", { days: 7 }) as {
       rangeDays?: number | null;

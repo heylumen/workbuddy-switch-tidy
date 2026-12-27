@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { HandoffPanel } from "@/components/handoff-panel";
 import { TrimPanel } from "@/components/trim-panel";
+import { SessionResidualCleanupDialog } from "@/components/session-residual-cleanup-dialog";
 import * as api from "@/lib/api";
 
 function formatBytes(bytes: number): string {
@@ -36,6 +37,7 @@ function formatTime(at: number): string {
  */
 export function StorageManager() {
   const [variant, setVariant] = useState<"cn" | "ai">("cn");
+  const [residualOpen, setResidualOpen] = useState(false);
   const [scan, setScan] = useState<api.StorageScan | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -113,7 +115,11 @@ export function StorageManager() {
         setError(result.reason || "恢复失败");
         return;
       }
-      toast.success("已恢复到原位", { description: result.restoredTo });
+      toast.success("已恢复到原位", {
+        description:
+          result.restoredTo ??
+          (typeof result.restored === "number" ? `已恢复 ${result.restored} 项到原位置` : undefined),
+      });
       await load();
     } catch (e) {
       setError(api.asError(e));
@@ -330,6 +336,28 @@ export function StorageManager() {
             ))}
         </div>
       )}
+
+      <div className="rounded-md border p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <p className="text-sm font-medium">会话残留深度清理（含回滚日志 / 子代理目录 / 表外孤立文件）</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              上方「已删除会话正文残留」只搬正文 jsonl；这里还会扫描 .file-rollback.ndjson、子代理目录与数据库已无记录的孤立文件。
+              只进回收站（可恢复、到期自动清理），需先退出客户端。
+            </p>
+          </div>
+          <Button size="sm" variant="outline" onClick={() => setResidualOpen(true)}>
+            <HardDrive className="size-3.5" />
+            扫描残留…
+          </Button>
+        </div>
+      </div>
+      <SessionResidualCleanupDialog
+        open={residualOpen}
+        onOpenChange={setResidualOpen}
+        variant={variant}
+        onCleaned={() => void load(variant)}
+      />
 
       <TrimPanel variant={variant} />
       <HandoffPanel />

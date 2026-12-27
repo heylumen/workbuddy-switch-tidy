@@ -47,9 +47,14 @@ export function variantSupportsTravel(variant: WbVariant): boolean {
   return variant !== "ai";
 }
 
-/** 自动签到仅国内版开放；国际版签到接口未开放（后端已按 inactive 归类），不展示入口。 */
-export function variantSupportsCheckin(variant: WbVariant): boolean {
-  return variant !== "ai";
+/**
+ * 签到（手动/自动）国内版与国际版均开放。
+ *
+ * 国际版自官方 5.12.5（2026-12-15）起上线签到活动，活动开关（`active`）与账号资格
+ * （企业号无个人签到、加密信封无接口凭据）由后端判定并返回 `inactive` / `skipped`。
+ */
+export function variantSupportsCheckin(_variant: WbVariant): boolean {
+  return true;
 }
 
 /** 国际版 Tab 切 CodeBuddy.app；国内版 Tab 仍切 CodeBuddy CN。 */

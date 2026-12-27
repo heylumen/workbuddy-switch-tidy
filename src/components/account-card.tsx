@@ -30,6 +30,7 @@ import {
 } from "@/components/account-chips";
 import type { ToolId } from "@/lib/supported-tools";
 import { cn } from "@/lib/utils";
+import { accountHealth } from "@/lib/account-health";
 import { toast } from "sonner";
 import * as api from "@/lib/api";
 import { accountIdentity, displayName } from "@/lib/account-display";
@@ -231,7 +232,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
     return () => window.clearInterval(timer);
   }, [rateLimits]);
   const name = displayName(account);
-  const expired = typeof account.expiresAt === "number" && account.expiresAt < Date.now();
+  const health = accountHealth(account, Date.now(), credit);
   const avatarClass = avatarTone(name);
   const resources = creditResources(credit);
   const visibleResources = resources.slice(0, 2);
@@ -274,7 +275,15 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
         })}
       {travelChip(travelStatus)}
       {rateLimitChip(rateLimits, now)}
-      {(account.needsRelogin || expired) && <Badge variant="warning" className={chipClass}>{account.needsRelogin ? "需重新登录" : "Token 已过期"}</Badge>}
+      {health.label && (
+        <Badge
+          variant={health.tone === "danger" ? "destructive" : "warning"}
+          className={chipClass}
+          title={health.detail ?? undefined}
+        >
+          {health.label}
+        </Badge>
+      )}
       {creditPriority && (
         <Tooltip>
           <TooltipTrigger asChild>

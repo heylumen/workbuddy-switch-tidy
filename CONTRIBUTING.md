@@ -60,7 +60,7 @@ python scripts/smoke-webui.py --dist dist        # 前端挂载冒烟（防白�
 python scripts/check-version-consistency.py
 python scripts/check-command-routes.py           # 改了命令/接口必跑
 python scripts/check-debt-ratchet.py             # 想加 TODO 或长文件会在这里被拦
-python scripts/check-repair-ledger.py docs/maintenance-status.md   # 公开维护状态；内部台账不在仓库
+python scripts/check-repair-ledger.py   # 在仓库根目录运行：默认校验最新 docs/repair-ledger-*.md
 python scripts/check-portability.py
 python scripts/check-demo-commands.py
 python scripts/check-legacy-colors.py
@@ -82,11 +82,11 @@ python scripts/check-pii.py README.md docs/*.md
 - 推送并通过全部 required checks
 - 版本一致性：`python scripts/check-version-consistency.py`
 - 隐私：`python scripts/check-pii.py <更新日志> README.md`
-- 资产：发布后 `python scripts/check-release-assets.py <tag> <本地资产...>`
-- 更新清单：`scripts/gen-update-json.sh` 默认仓库已是 `heylumen/workbuddy-switch-tidy`
+- 资产：发布后 `python scripts/check-release-assets.py <tag> <本地 EXE> releases/latest.json`，并加跑 `--structural` 校验与线上 SHA256 回读比对
+- 更新清单：只用精简版 `latest.json`（`version` / `pub_date` / `notes` 三字段）；上游签名更新流程脚本（`gen-update-json.sh`、`merge-update-manifests.py`）**已废弃**，仅历史保留
 
 ## 当前限制
 
-- `.github/workflows/build.yml` 已存在三平台矩阵；安装包仍以 CI artifact 为准，发布需单独签名/校验；
-- macOS/lint runner 偶发被平台取消，必须重跑而不是跳过；
-- 本地提交未推送前，不能宣称 CI 已通过。
+- 本仓库只发 **Windows 单文件便携 EXE**（不做签名 NSIS/DMG）；Release 标题 `name` 统一与 `tag` 一致写 **`vX.Y.Z`**，上传资产只传 EXE 与 `latest.json`（label 留空）；推荐「先草稿 → 传资产 → 再发布」避免 `release-smoke` 抢跑；
+- 发版验收 `release-smoke` 是 `release` `published` 事件触发的自动门禁（前端挂载、资产结构、`/releases/latest`、线上 EXE 启动存活）；
+- GitHub macOS 运行器池存在外部容量波动：任务排队约 15 分钟未分到 runner 会被平台自动取消，应以重跑观察；本地提交未推送前不能宣称 CI 已通过。

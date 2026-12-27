@@ -25,6 +25,7 @@ import { displayName } from "@/lib/account-display";
 import * as api from "@/lib/api";
 import type { AccountMeta, Session, SessionGroupClient, SessionGroupCurrentAccount, SessionGroupDetail, SessionGroupList, SessionGroupMemberDetail, SessionGroupSummary, SessionGroupUnifyPlan, SessionSyncMode, DeletePropagationPreview, WbVariant } from "@/lib/types";
 import { CanonicalAuditDialog } from "@/components/canonical-audit-dialog";
+import { SessionCwdRepairDialog } from "@/components/session-cwd-repair-dialog";
 import { SessionSearchDialog } from "@/components/session-search-dialog";
 import { accountVariant, variantLabel } from "@/lib/variant";
 import { useAccountsStore } from "@/stores/accounts";
@@ -984,6 +985,10 @@ export default function SessionsPage() {
             <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
               <SessionSearchDialog variant={variantScope} />
               <CanonicalAuditDialog variant={variantScope} />
+              <CwdRepairEntryButton
+                variant={variantScope}
+                onRepaired={() => void (selectedGroupId ? reloadSelectedGroup({ refreshList: true }) : reloadGroups())}
+              />
               {bulkSync ? (
                 <Button variant="outline" size="sm" className="shrink-0" onClick={() => { bulkCancelRef.current = true; }}><Loader2 className="animate-spin" />同步中 {bulkSync.done}/{bulkSync.total}</Button>
               ) : (
@@ -1488,4 +1493,43 @@ function notifyResult(report: { synced?: unknown[]; skipped?: unknown[]; errors?
   if (report.needsRecovery) toast.error("会话操作待恢复", { description: report.temporaryFiles?.map((item) => item.reason).join("；") || "已保留恢复所需材料。" });
   if (report.editorError) toast.warning("VS Code 未能自动重新打开", { description: report.editorError });
   if (synced === 0 && skipped === 0 && errors.length === 0 && !report.needsRecovery) toast.info("当前没有需要同步的副本");
+}
+
+
+/** 会话工作目录修复入口：显式选择目标档位（国内版/国际版），避免跨档误修 workbuddy.db。 */
+function CwdRepairEntryButton({ variant, onRepaired }: { variant: WbVariant; onRepaired: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [targetVariant, setTargetVariant] = useState<WbVariant>(variant);
+  return (
+    <>
+      <div className="flex items-center gap-1">
+        <Select value={targetVariant} onValueChange={(value) => setTargetVariant(value as WbVariant)}>
+          <SelectTrigger size="sm" className="h-9 w-24 shrink-0 bg-background text-xs" aria-label="目录修复目标档位">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="cn">国内版</SelectItem>
+            <SelectItem value="ai">国际版</SelectItem>
+          </SelectContent>
+        </Select>
+        <DemoAction>
+          <Button
+            variant="outline"
+            size="sm"
+            className="shrink-0"
+            title="检测并修复会话 cwd 与空间目录不一致的问题（迁移正文与关联附件、同步侧边栏快照，自动备份数据库）"
+            onClick={() => setOpen(true)}
+          >
+            目录修复
+          </Button>
+        </DemoAction>
+      </div>
+      <SessionCwdRepairDialog
+        open={open}
+        onOpenChange={setOpen}
+        variant={targetVariant}
+        onRepaired={onRepaired}
+      />
+    </>
+  );
 }

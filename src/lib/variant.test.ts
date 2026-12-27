@@ -80,9 +80,9 @@ describe("档位能力开关", () => {
     expect(variantSupportsTravel("ai")).toBe(false);
   });
 
-  it("自动签到仅国内版开放", () => {
+  it("签到国内版与国际版均开放（活动开关与账号资格由后端判定）", () => {
     expect(variantSupportsCheckin("cn")).toBe(true);
-    expect(variantSupportsCheckin("ai")).toBe(false);
+    expect(variantSupportsCheckin("ai")).toBe(true);
   });
 
   it("只有国际版切 CodeBuddy.app", () => {

@@ -7,6 +7,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Download,
   Gauge,
   ListTree,
   Loader2,
@@ -57,8 +58,11 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Skeleton } from "@/components/ui/skeleton";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { toast } from "sonner";
+
 import * as api from "@/lib/api";
 import { getStackedSegmentVisualLayout } from "@/lib/stacked-bar-visuals";
+import { buildRequestRowsCsv } from "@/lib/token-csv";
 import type {
   TokenStatistics,
   TokenStatsGroup,
@@ -1298,6 +1302,26 @@ function RequestUsageCell({ row }: { row: TokenStatsRequestRow }) {
  * 明细表格与分页。页状态挂在 `DialogContent` 的子组件里：Radix 关闭即卸载，
  * 因此重新打开弹框会自动回到第 1 页，不需要额外的重置逻辑。
  */
+function exportRequestRowsCsv(rows: TokenStatsRequestRow[], records: number) {
+  const blob = new Blob([buildRequestRowsCsv(rows)], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+  link.href = url;
+  link.download = `workbuddy-token-requests-${stamp}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+  if (rows.length < records) {
+    toast.success(`已导出已加载的 ${rows.length} 条明细`, {
+      description: `该来源共 ${records} 次调用，统计接口仅返回最近 ${rows.length} 条。`,
+    });
+  } else {
+    toast.success(`已导出 ${rows.length} 条请求明细 CSV`);
+  }
+}
+
 function RequestDetailRows({ rows, records }: { rows: TokenStatsRequestRow[]; records: number }) {
   const [page, setPage] = useState(0);
   const pageCount = Math.max(1, Math.ceil(rows.length / REQUEST_PAGE_SIZE));
@@ -1349,11 +1373,23 @@ function RequestDetailRows({ rows, records }: { rows: TokenStatsRequestRow[]; re
         </Table>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[11px] text-muted-foreground">
-          {rows.length < records
-            ? `仅展示最近 ${exact.format(rows.length)} 条（共 ${exact.format(records)} 次调用）`
-            : `共 ${exact.format(rows.length)} 次调用`}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[11px] text-muted-foreground">
+            {rows.length < records
+              ? `仅展示最近 ${exact.format(rows.length)} 条（共 ${exact.format(records)} 次调用）`
+              : `共 ${exact.format(rows.length)} 次调用`}
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 px-2 text-xs"
+            disabled={rows.length === 0}
+            onClick={() => exportRequestRowsCsv(rows, records)}
+          >
+            <Download className="size-3.5" />
+            导出 CSV
+          </Button>
+        </div>
         <div className="flex items-center gap-2">
           <Button
             variant="outline"

@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-switch-tidy-darwin-x64",
-  "version": "1.0.20",
+  "version": "1.0.21",
   "description": "workbuddy-switch platform binary (darwin-x64)",
   "os": [
     "darwin"

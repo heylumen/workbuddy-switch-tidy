@@ -2291,3 +2291,120 @@ pub async fn collapse_sessions(account_id: String) -> Result<Value, String> {
     .await
     .map_err(|e| e.to_string())?
 }
+
+// ---------------------------------------------------------------------------
+// 会话工作目录修复与空间残留清理（移植上游 zhujinrun 能力 + 本仓库回收站安全口径）
+// ---------------------------------------------------------------------------
+
+/// 工作目录修复：只读扫描 `sessions.cwd` 与所属空间目录不一致的会话。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn detect_session_cwd_issues(
+    variant: Option<String>,
+    uid: Option<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = wb_switch_core::modules::session_cwd_repair::detect_issues_for_user(
+            variant,
+            uid.as_deref(),
+        )?;
+        serde_json::to_value(report).map_err(|e| format!("序列化检测报告失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 工作目录修复：按用户输入的旧目录检索可重绑定会话（只读）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn find_sessions_by_old_cwd(
+    variant: Option<String>,
+    old_cwd: String,
+    uid: Option<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        let list = wb_switch_core::modules::session_cwd_repair::find_by_old_cwd_for_user(
+            variant,
+            &old_cwd,
+            uid.as_deref(),
+        )?;
+        serde_json::to_value(list).map_err(|e| format!("序列化候选会话失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 工作目录修复（带守护）：需要时关闭 WorkBuddy → 备份并修复 → 重新启动 WorkBuddy。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn apply_session_cwd_repair_with_restart(
+    variant: Option<String>,
+    overrides: Option<Vec<wb_switch_core::modules::session_cwd_repair::CwdOverride>>,
+    uid: Option<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    let overrides = overrides.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = wb_switch_core::modules::session_cwd_repair::apply_repair_with_restart(
+            variant,
+            &overrides,
+            uid.as_deref(),
+        )?;
+        serde_json::to_value(result).map_err(|e| format!("序列化修复结果失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 空间残留扫描：列出已软删但磁盘有产物、以及数据库无记录的孤立产物（只读）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn scan_session_residuals(
+    variant: Option<String>,
+    uid: Option<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        let report =
+            wb_switch_core::modules::session_residual::scan_residuals(variant, uid.as_deref())?;
+        serde_json::to_value(report).map_err(|e| format!("序列化残留扫描结果失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 空间残留清理：把选中残留会话的产物移入工具回收站（需客户端已退出，可在存储管理恢复）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn clean_session_residuals(
+    variant: Option<String>,
+    uid: Option<String>,
+    session_ids: Vec<String>,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = wb_switch_core::modules::session_residual::clean_residuals(
+            variant,
+            uid.as_deref(),
+            &session_ids,
+        )?;
+        serde_json::to_value(result).map_err(|e| format!("序列化残留清理结果失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 会话正文只读解析：按用户提问轮次汇总摘要、步数、工具/命令、改动文件、失败与耗时。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_session_transcript(
+    variant: Option<String>,
+    session_id: String,
+) -> Result<Value, String> {
+    let variant = WbVariant::parse(variant.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = wb_switch_core::modules::session_transcript::get_session_transcript(
+            variant,
+            &session_id,
+        )?;
+        serde_json::to_value(report).map_err(|e| format!("序列化会话记录失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

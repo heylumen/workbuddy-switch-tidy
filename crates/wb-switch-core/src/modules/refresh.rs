@@ -253,9 +253,43 @@ fn refresh_headers(account: &Value, refresh_token: &str) -> HashMap<String, Stri
 ///
 /// 这是**自动刷新**入口：连续失败 3 次后熔断 30 分钟，暂停期内不发请求。
 /// 用户手动刷新走 [`refresh_account_token_forced`]，不受暂停限制。
+/// 官方客户端此刻正登录并运行着这个账号：它的 refresh token 由客户端自己轮换，
+/// 我们再拿旧副本去刷会把客户端的链一起作废（两边互刷 → 12153 revoked）。
+/// 只有「客户端没在用它」的凭据才归我们自动刷新。
+fn skip_for_live_client(
+    uid: Option<&str>,
+    client_running: bool,
+    live_client_uid: Option<&str>,
+) -> bool {
+    if !client_running {
+        return false;
+    }
+    match (uid, live_client_uid) {
+        (Some(ours), Some(live)) if !ours.trim().is_empty() => ours == live,
+        _ => false,
+    }
+}
+
 pub async fn refresh_account_token(account: Value) -> Value {
     if let Some(remaining) = account_circuit::pause_remaining_ms(&account, now_ms()) {
         return paused_account(account, remaining);
+    }
+    // 凭据归属保护（借鉴 workbuddy-shift 的 credential-owner 思路）：
+    // 客户端当前在用这个账号时，自动刷新跳过（手动「立即刷新」走 forced 入口不受此限）。
+    let variant = crate::modules::account::variant_of(&account);
+    let uid = crate::modules::account::get_str(&account, "uid");
+    let client_running = crate::modules::process::is_workbuddy_running(variant);
+    let live_uid = if client_running {
+        crate::modules::auth_file::current_account_uid(variant)
+    } else {
+        None
+    };
+    if skip_for_live_client(uid.as_deref(), client_running, live_uid.as_deref()) {
+        let mut account = account;
+        account["refresh_skipped"] = json!(true);
+        account["refresh_skipped_reason"] =
+            json!("官方客户端正在使用此账号，自动刷新跳过以免两边轮换同一凭据互相作废");
+        return account;
     }
     refresh_account_token_inner(account).await
 }
@@ -701,6 +735,15 @@ mod tests {
             ),
             RefreshFailure::Auth
         );
+    }
+
+    #[test]
+    fn live_client_account_is_skipped_for_auto_refresh() {
+        assert!(skip_for_live_client(Some("u-1"), true, Some("u-1")));
+        assert!(!skip_for_live_client(Some("u-1"), true, Some("u-2")));
+        assert!(!skip_for_live_client(Some("u-1"), false, Some("u-1")));
+        assert!(!skip_for_live_client(None, true, None));
+        assert!(!skip_for_live_client(Some(""), true, Some("")));
     }
 
     #[test]

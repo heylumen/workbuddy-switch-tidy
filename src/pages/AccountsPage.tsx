@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import {
   Columns3,
   Copy,
+  Download,
   ExternalLink,
   FileDown,
   FileUp,
@@ -80,6 +81,13 @@ import {
   writeAccountSortMode,
 } from "@/lib/account-sort";
 import { cn } from "@/lib/utils";
+import {
+  ACCOUNT_HEALTH_FILTER_OPTIONS,
+  accountHealth,
+  matchesHealthFilter,
+  type AccountHealthFilter,
+} from "@/lib/account-health";
+import { findMissingLocalAccount } from "@/lib/local-account-discovery";
 import { useAccountsStore } from "@/stores/accounts";
 
 /**
@@ -169,6 +177,7 @@ export default function AccountsPage() {
     error,
     fetchAll,
     deleteAccount,
+    importLocal,
     creditMap,
     creditLoadingMap,
     creditUpdatedAtMap,
@@ -179,6 +188,8 @@ export default function AccountsPage() {
     setClientStatus,
   } = useAccountsStore();
   const [oauthOpen, setOauthOpen] = useState(false);
+  const [importingLocal, setImportingLocal] = useState(false);
+  const [healthFilter, setHealthFilter] = useState<AccountHealthFilter>("all");
   const [exportOpen, setExportOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [switchAccount, setSwitchAccount] = useState<AccountMeta | null>(null);
@@ -245,23 +256,35 @@ export default function AccountsPage() {
     () => accounts.filter((account) => accountVariant(account) === variant),
     [accounts, variant],
   );
+  /** 本机当前登录但未入当前档位账号库的账号（仅提醒，由用户一键导入，不静默写入）。 */
+  const missingLocalAccount = useMemo(
+    () => findMissingLocalAccount(status, accounts, variant),
+    [status, accounts, variant],
+  );
+  const filteredAccounts = useMemo(() => {
+    if (healthFilter === "all") return visibleAccounts;
+    const now = Date.now();
+    return visibleAccounts.filter((account) =>
+      matchesHealthFilter(accountHealth(account, now, creditMap[account.id]), healthFilter),
+    );
+  }, [visibleAccounts, healthFilter, creditMap]);
   const appName = variantAppName(variant);
   const travelAvailable = variantSupportsTravel(variant);
   const checkinAvailable = variantSupportsCheckin(variant);
   /** 旅行 chip 与旅行状态轮询只在自动旅行开启后生效（配置未读到 = 未开启）。 */
   const autoTravelEnabled = travelAvailable && autoTravelConfig?.enabled === true;
-  /** 刷新按钮文案：国际版没有签到接口，只刷新积分。 */
-  const refreshCreditsLabel = checkinAvailable ? "刷新全部账号积分并签到（仅在签到时间段内签到；忽略已关闭自动签到的账号）" : "刷新全部账号积分";
+  /** 刷新按钮文案：支持签到的档位提示签到条件；企业号等不具备个人签到资格的账号由后端跳过。 */
+  const refreshCreditsLabel = checkinAvailable ? "刷新全部账号积分并签到（仅在签到时间段内签到；忽略已关闭自动签到及不支持个人签到的账号）" : "刷新全部账号积分";
   /** 关闭自动签到的账号 id（配置未读到/读取失败 = 空名单）。 */
   const excludedCheckinIds = useMemo(
     () => new Set(autoCheckinConfig?.excluded_account_ids ?? []),
     [autoCheckinConfig],
   );
-  /** 今日签到状态只查未关闭自动签到的账号；配置就绪前不发请求。 */
+  /** 今日签到状态只查未关闭自动签到且支持个人签到的账号（企业号无个人签到）；配置就绪前不发请求。 */
   const autoCheckinAccountIds = useMemo(() => {
     if (!checkinAvailable || !autoCheckinSettled) return [];
     return visibleAccounts
-      .filter((account) => !excludedCheckinIds.has(account.id))
+      .filter((account) => !excludedCheckinIds.has(account.id) && !account.isEnterprise)
       .map((account) => account.id);
   }, [visibleAccounts, checkinAvailable, autoCheckinSettled, excludedCheckinIds]);
   /** 紧凑模式：卡片更小、同屏更多列；默认开启，持久化到 localStorage */
@@ -341,6 +364,20 @@ export default function AccountsPage() {
     }
   }
 
+  /** 从本机登录态导入当前账号（客户端里登录后的账号不会自动进入账号库）。 */
+  async function onImportLocal() {
+    setImportingLocal(true);
+    try {
+      const acc = await importLocal();
+      await fetchAll();
+      toast.success("已导入本机账号", { description: displayName(acc) });
+    } catch (e) {
+      toast.error("导入失败", { description: api.asError(e) });
+    } finally {
+      setImportingLocal(false);
+    }
+  }
+
   async function refreshVscodeExtStatus() {
     try {
       setClientStatus({ vscodeExt: await api.getVscodeExtStatus() });
@@ -417,7 +454,7 @@ export default function AccountsPage() {
     };
   }, [accounts.length, variant, enabledTools]);
 
-  // 配置就绪后查询未关闭自动签到的账号；国际版没有签到接口，不查询状态。
+  // 配置就绪后查询未关闭自动签到的个人账号今日签到状态；不支持签到的档位不查询。
   useEffect(() => {
     if (!autoCheckinAccountIds.length) return;
     let cancelled = false;
@@ -622,22 +659,31 @@ export default function AccountsPage() {
   async function onCheckin(a: AccountMeta) {
     try {
       const res = await api.checkin(a.id);
-      const label =
-        res.result === "success"
-          ? "签到成功"
-          : res.result === "already"
-            ? "今天已签到"
-            : "签到失败";
-      const description = `${displayName(a)}${res.error ? `：${res.error}` : ""}`;
-      if (res.result === "error") toast.error(label, { description });
-      else toast.success(label, { description });
+      if (res.result === "success") {
+        const detail = res.credit != null ? `${displayName(a)}：+${res.credit} 积分` : displayName(a);
+        toast.success("签到成功", { description: detail });
+      } else if (res.result === "already") {
+        toast.success("今天已签到", { description: displayName(a) });
+      } else if (res.result === "inactive" || res.inactive === true) {
+        toast.info("签到活动未开放", {
+          description: `${displayName(a)}${res.message ? `：${res.message}` : "：当前活动未开启或已结束"}`,
+        });
+      } else if (res.result === "skipped") {
+        toast.info("已跳过签到", {
+          description: `${displayName(a)}：${res.message || res.error || "当前账号不满足个人签到条件"}`,
+        });
+      } else {
+        toast.error("签到失败", {
+          description: `${displayName(a)}${res.error ? `：${res.error}` : ""}`,
+        });
+      }
       // 手动签到已完成状态核验，直接使用回执，避免为已关闭账号再触发展示查询。
       if (res.result === "success" || res.result === "already") {
         setCheckinMap((prev) => ({ ...prev, [a.id]: true }));
+        // 签到成功/已签到会带来积分变动，force 刷新该账号积分
+        void refreshCredits([a.id]);
       }
       void fetchAll();
-      // 签到成功/已签到会带来积分变动，force 刷新该账号积分
-      if (res.result !== "error") void refreshCredits([a.id]);
     } catch (e) {
       toast.error("签到失败", { description: api.asError(e) });
     }
@@ -678,6 +724,9 @@ export default function AccountsPage() {
           const inactive = entries.filter((e) => e.inactive === true || e.result === "inactive").length;
           const skipped = entries.filter((e) => e.result === "skipped" && e.reason === "auto_checkin_disabled").length;
           const outsideWindow = entries.filter((e) => e.result === "skipped" && e.reason === "outside_checkin_window").length;
+          const skippedIneligible = entries.filter(
+            (e) => e.result === "skipped" && e.reason !== "auto_checkin_disabled" && e.reason !== "outside_checkin_window",
+          ).length;
           const parts: string[] = [];
           if (success > 0) parts.push(`${success} 个签到成功`);
           if (already > 0) parts.push(`${already} 个已签到`);
@@ -685,6 +734,7 @@ export default function AccountsPage() {
           if (failed > 0) parts.push(`${failed} 个失败`);
           if (skipped > 0) parts.push(`已忽略 ${skipped} 个关闭自动签到的账号`);
           if (outsideWindow > 0) parts.push(`${outsideWindow} 个未到签到时间段`);
+          if (skippedIneligible > 0) parts.push(`${skippedIneligible} 个因企业号/凭据限制/风控跳过`);
           summary = res.status === "skipped" && res.reason === "already_running"
             ? "签到任务正在进行，本次仅刷新积分"
             : parts.length > 0 ? parts.join("，") : "无账号需要签到";
@@ -701,8 +751,12 @@ export default function AccountsPage() {
             // 全部被跳过或官方未开放签到活动：既不算成功也不算失败，不呈现为绿色成功。
             notify = toast.info;
           }
-          // 只重查实际处理过的账号状态；被跳过的账号本次未发请求，状态保持未知。
-          const next = await fetchTodayCheckinMap(entries.filter((e) => e.result !== "skipped").map((e) => e.accountId));
+          // 只重查实际可能已签到的账号状态；被跳过或未开放活动的账号不重复查询。
+          const next = await fetchTodayCheckinMap(
+            entries
+              .filter((e) => e.result !== "skipped" && e.result !== "inactive" && e.inactive !== true)
+              .map((e) => e.accountId),
+          );
           if (Object.keys(next).length > 0) {
             setCheckinMap((prev) => ({ ...prev, ...next }));
           }
@@ -779,9 +833,9 @@ export default function AccountsPage() {
 
   const current = status?.current;
   const creditOrderingReady =
-    visibleAccounts.length > 0 &&
-    visibleAccounts.every((account) => Boolean(creditMap[account.id]) && !creditLoadingMap[account.id]);
-  const orderedAccounts = sortAccounts(visibleAccounts, sortMode, {
+    filteredAccounts.length > 0 &&
+    filteredAccounts.every((account) => Boolean(creditMap[account.id]) && !creditLoadingMap[account.id]);
+  const orderedAccounts = sortAccounts(filteredAccounts, sortMode, {
     creditMap,
     creditOrderingReady,
   });
@@ -935,6 +989,18 @@ export default function AccountsPage() {
           <div className="flex flex-wrap items-center gap-2.5">
             <DemoAction>
               <Button
+                className="h-10 px-4"
+                variant="outline"
+                disabled={importingLocal}
+                onClick={() => void onImportLocal()}
+                title="把客户端当前登录的账号导入账号库（已登录多个账号时逐个登录后各导入一次）"
+              >
+                {importingLocal ? <Loader2 className="animate-spin" /> : <Download />}
+                {variant === "ai" ? "导入本机国际版账号" : "导入本机账号"}
+              </Button>
+            </DemoAction>
+            <DemoAction>
+              <Button
                 className="h-10 bg-primary px-4 text-primary-foreground shadow-sm hover:bg-primary/90"
                 onClick={() => setOauthOpen(true)}
               >
@@ -964,6 +1030,35 @@ export default function AccountsPage() {
         <Alert variant="destructive" className="mb-4">
           <AlertTitle>加载失败</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {missingLocalAccount && (
+        <Alert className="mb-4">
+          <Download />
+          <AlertTitle>{appName}当前登录的账号尚未加入账号库</AlertTitle>
+          <AlertDescription>
+            <p>
+              检测到本机已登录「{missingLocalAccount.label}」
+              {missingLocalAccount.uid ? `（UID ${missingLocalAccount.uid.slice(0, 8)}…）` : ""}
+              ，但它不在当前{variantLabel(variant)}账号列表里。客户端里登录的账号不会自动入库，未入库将无法从这里切回它。
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              若客户端里登录过多个账号，可在客户端逐个登录后各导入一次；切号时会保留客户端多账号列表。
+            </p>
+            <DemoAction>
+              <Button
+                className="mt-2"
+                size="sm"
+                variant="outline"
+                disabled={importingLocal}
+                onClick={() => void onImportLocal()}
+              >
+                {importingLocal ? <Loader2 className="animate-spin" /> : <Download />}
+                一键导入本机账号
+              </Button>
+            </DemoAction>
+          </AlertDescription>
         </Alert>
       )}
 
@@ -1022,9 +1117,11 @@ export default function AccountsPage() {
             <Badge
               variant="secondary"
               className="h-6 min-w-6 rounded-full border-0 px-1.5 text-[11px] tabular-nums text-muted-foreground shadow-none"
-              aria-label={`${visibleAccounts.length} 个${variantLabel(variant)}账号`}
+              aria-label={`${orderedAccounts.length} 个${variantLabel(variant)}账号`}
             >
-              {visibleAccounts.length}
+              {healthFilter === "all"
+                ? visibleAccounts.length
+                : `${orderedAccounts.length}/${visibleAccounts.length}`}
             </Badge>
           </div>
           <TooltipProvider delayDuration={400}>
@@ -1044,6 +1141,25 @@ export default function AccountsPage() {
                 </TooltipTrigger>
                 <TooltipContent side="top">迁移账号资料（记忆 / 人格 / 偏好）</TooltipContent>
               </Tooltip>
+              <Select
+                value={healthFilter}
+                onValueChange={(value) => setHealthFilter(value as AccountHealthFilter)}
+              >
+                <SelectTrigger
+                  size="sm"
+                  className="h-9 w-auto min-w-28 gap-1.5 border-0 bg-transparent px-2 text-xs text-muted-foreground shadow-none hover:bg-accent hover:text-foreground"
+                  aria-label="账号状态筛选"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {ACCOUNT_HEALTH_FILTER_OPTIONS.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
               <Select value={sortMode} onValueChange={changeSortMode}>
                 <SelectTrigger
                   size="sm"
@@ -1119,6 +1235,13 @@ export default function AccountsPage() {
               "暂无账号。点击上方「OAuth 扫码添加」接入账号；本机已登录的账号也请一并添加，以便随时切回。"
             )}
           </div>
+        ) : orderedAccounts.length === 0 ? (
+          <div className="rounded-xl border border-dashed px-4 py-16 text-center text-sm text-muted-foreground">
+            <p>当前状态筛选条件下没有账号。</p>
+            <Button variant="outline" size="sm" className="mt-3" onClick={() => setHealthFilter("all")}>
+              清除状态筛选
+            </Button>
+          </div>
         ) : (
           <div className={cn("grid min-w-0 gap-5", compact ? "grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))]" : "grid-cols-[repeat(auto-fit,minmax(min(100%,340px),1fr))]")}>
             {/* 不要给这个网格加 items-start：它会覆盖 Grid 默认的 stretch，让同排卡片因内容长度不同而
@@ -1131,10 +1254,10 @@ export default function AccountsPage() {
                 onDelete={onDelete}
                 onSwitch={setSwitchAccount}
                 onShowInfo={setInfoTarget}
-                onCheckin={checkinAvailable ? onCheckin : undefined}
+                onCheckin={checkinAvailable && !a.isEnterprise ? onCheckin : undefined}
                 onRefresh={onRefresh}
                 todayCheckedIn={checkinMap[a.id]}
-                autoCheckinAllowed={checkinAvailable && autoCheckinSettled ? !excludedCheckinIds.has(a.id) : undefined}
+                autoCheckinAllowed={checkinAvailable && autoCheckinSettled && !a.isEnterprise ? !excludedCheckinIds.has(a.id) : undefined}
                 travelStatus={autoTravelEnabled ? travelMap[a.id] : undefined}
                 rateLimits={rateLimitEnabled ? rateLimitMap[a.id] : undefined}
                 credit={creditMap[a.id]}

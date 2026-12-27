@@ -200,6 +200,27 @@ fn routes() -> Router {
             post(api_auth_snapshot_capture),
         )
         .route("/api/auth/snapshot-seed", post(api_auth_snapshot_seed))
+        .route(
+            "/api/sessions/cwd-repair/detect",
+            post(api_detect_session_cwd_issues),
+        )
+        .route(
+            "/api/sessions/cwd-repair/find-by-old-cwd",
+            post(api_find_sessions_by_old_cwd),
+        )
+        .route(
+            "/api/sessions/cwd-repair/apply",
+            post(api_apply_session_cwd_repair_with_restart),
+        )
+        .route(
+            "/api/sessions/residual-scan",
+            post(api_scan_session_residuals),
+        )
+        .route("/api/sessions/transcript", post(api_get_session_transcript))
+        .route(
+            "/api/sessions/residual-clean",
+            post(api_clean_session_residuals),
+        )
         .route("/api/storage/orphan-scan", post(api_storage_orphan_scan))
         .route("/api/storage/orphan-trash", post(api_storage_orphan_trash))
         .route("/api/session/recover-plan", post(api_session_recover_plan))
@@ -2914,6 +2935,158 @@ async fn api_clear_notifications() -> Response {
     match notifications::clear() {
         Ok(()) => json_ok(json!({ "cleared": true })),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+fn session_tools_variant(body: &Value) -> WbVariant {
+    match body.get("variant").and_then(Value::as_str).unwrap_or("cn") {
+        "ai" => WbVariant::Ai,
+        _ => WbVariant::Cn,
+    }
+}
+
+fn session_tools_uid(body: &Value) -> Option<String> {
+    body.get("uid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+async fn api_detect_session_cwd_issues(Json(body): Json<Value>) -> Response {
+    let variant = session_tools_variant(&body);
+    let uid = session_tools_uid(&body);
+    match tokio::task::spawn_blocking(move || {
+        wb_switch_core::modules::session_cwd_repair::detect_issues_for_user(variant, uid.as_deref())
+            .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+    })
+    .await
+    {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(err)) => json_err(err, StatusCode::BAD_REQUEST),
+        Err(err) => json_err(err.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn api_find_sessions_by_old_cwd(Json(body): Json<Value>) -> Response {
+    let variant = session_tools_variant(&body);
+    let uid = session_tools_uid(&body);
+    let old_cwd = body
+        .get("oldCwd")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    match tokio::task::spawn_blocking(move || {
+        wb_switch_core::modules::session_cwd_repair::find_by_old_cwd_for_user(
+            variant,
+            &old_cwd,
+            uid.as_deref(),
+        )
+        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+    })
+    .await
+    {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(err)) => json_err(err, StatusCode::BAD_REQUEST),
+        Err(err) => json_err(err.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn api_apply_session_cwd_repair_with_restart(Json(body): Json<Value>) -> Response {
+    let variant = session_tools_variant(&body);
+    let uid = session_tools_uid(&body);
+    let raw_overrides = body.get("overrides").cloned().unwrap_or_else(|| json!([]));
+    let overrides = match serde_json::from_value::<
+        Vec<wb_switch_core::modules::session_cwd_repair::CwdOverride>,
+    >(raw_overrides)
+    {
+        Ok(v) => v,
+        Err(err) => {
+            return json_err(
+                format!("overrides 格式错误：{err}"),
+                StatusCode::BAD_REQUEST,
+            )
+        }
+    };
+    match tokio::task::spawn_blocking(move || {
+        wb_switch_core::modules::session_cwd_repair::apply_repair_with_restart(
+            variant,
+            &overrides,
+            uid.as_deref(),
+        )
+        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+    })
+    .await
+    {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(err)) => json_err(err, StatusCode::BAD_REQUEST),
+        Err(err) => json_err(err.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn api_scan_session_residuals(Json(body): Json<Value>) -> Response {
+    let variant = session_tools_variant(&body);
+    let uid = session_tools_uid(&body);
+    match tokio::task::spawn_blocking(move || {
+        wb_switch_core::modules::session_residual::scan_residuals(variant, uid.as_deref())
+            .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+    })
+    .await
+    {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(err)) => json_err(err, StatusCode::BAD_REQUEST),
+        Err(err) => json_err(err.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn api_clean_session_residuals(Json(body): Json<Value>) -> Response {
+    let variant = session_tools_variant(&body);
+    let uid = session_tools_uid(&body);
+    let session_ids: Vec<String> = body
+        .get("sessionIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    match tokio::task::spawn_blocking(move || {
+        wb_switch_core::modules::session_residual::clean_residuals(
+            variant,
+            uid.as_deref(),
+            &session_ids,
+        )
+        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+    })
+    .await
+    {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(err)) => json_err(err, StatusCode::BAD_REQUEST),
+        Err(err) => json_err(err.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn api_get_session_transcript(Json(body): Json<Value>) -> Response {
+    let variant = session_tools_variant(&body);
+    let session_id = body
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if session_id.is_empty() {
+        return json_err("缺少 sessionId".to_string(), StatusCode::BAD_REQUEST);
+    }
+    match tokio::task::spawn_blocking(move || {
+        wb_switch_core::modules::session_transcript::get_session_transcript(variant, &session_id)
+            .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+    })
+    .await
+    {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(err)) => json_err(err, StatusCode::BAD_REQUEST),
+        Err(err) => json_err(err.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
 

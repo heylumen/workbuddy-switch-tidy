@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { displayName } from "@/lib/account-display";
+import { accountHealth } from "@/lib/account-health";
 import type { AccountMeta } from "@/lib/types";
 
 interface Issue {
@@ -61,7 +62,7 @@ export function AccountsHealthBar({
       let severity: "error" | "warning" = "warning";
 
       if (account.needsRelogin) {
-        reasons.push("需要重新登录");
+        reasons.push(accountHealth(account).kind === "revoked" ? "已确认吊销" : "需要重新登录");
         severity = "error";
       }
       const expiresAt = toMillis(account.expiresAt);

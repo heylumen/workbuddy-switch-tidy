@@ -292,7 +292,17 @@ fn identity_email(account: &Value) -> Option<String> {
 pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value) -> Value {
     let collected_uid = get_str(&collected, "uid");
     let collected_email = identity_email(&collected);
+    // 身份 = uid + 档位：同一手机号/邮箱可能同时登录国内版与国际版，两档账号库各有一条记录。
+    // 只比 uid 会让后登录的一档把另一档的账号覆盖掉（登录 → 账号列表少一条）。
+    // 例外：再次采集（如刷新）可能不带档位字段——此时按 uid 命中并继承已有档位，
+    // 不能当成新账号追加（见 upsert_keeps_variant_of_recollected_account）。
+    let collected_variant = variant_of(&collected);
+    let collected_has_variant = get_str(&collected, "variant").is_some()
+        || get_str(&collected, "domain").is_some_and(|d| !d.trim().is_empty());
     let matches_identity = |existing: &Value| {
+        if collected_has_variant && variant_of(existing) != collected_variant {
+            return false;
+        }
         if let Some(uid) = collected_uid.as_deref() {
             return get_str(existing, "uid").as_deref() == Some(uid);
         }
@@ -468,10 +478,25 @@ pub fn update_account_display_in(
 fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
     let id = get_str(updated, "id");
     let uid = get_str(updated, "uid");
+    // 档位口径与 upsert_collected_account 一致：显式带档位/domain 时只匹配同档；
+    // 刷新回写可能缺档位字段，此时不拦匹配，命中后由 inherit_existing_variant 继承。
+    let updated_variant = variant_of(updated);
+    let updated_has_variant = get_str(updated, "variant").is_some()
+        || get_str(updated, "domain").is_some_and(|d| !d.trim().is_empty());
+    let variant_matches =
+        |existing: &Value| !updated_has_variant || variant_of(existing) == updated_variant;
     let id_matched_index = id.as_deref().and_then(|id| {
-        accounts
-            .iter()
-            .position(|a| get_str(a, "id").as_deref() == Some(id))
+        accounts.iter().position(|a| {
+            if get_str(a, "id").as_deref() != Some(id) || !variant_matches(a) {
+                return false;
+            }
+            // 本地 id 是主键，但不能让「带别人 uid 的同 id 记录」把另一个账号整行覆盖掉；
+            // 双方都有非空 uid 且不同时，视为外部 id 冲突，回退按 uid 匹配或换发新 id 追加。
+            match (get_str(a, "uid"), uid.as_deref()) {
+                (Some(existing_uid), Some(new_uid)) => existing_uid == new_uid,
+                _ => true,
+            }
+        })
     });
     let uid_matched_index = id_matched_index
         .is_none()
@@ -479,7 +504,7 @@ fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
             uid.as_deref().and_then(|uid| {
                 accounts
                     .iter()
-                    .position(|a| get_str(a, "uid").as_deref() == Some(uid))
+                    .position(|a| get_str(a, "uid").as_deref() == Some(uid) && variant_matches(a))
             })
         })
         .flatten();
@@ -513,7 +538,13 @@ fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
     }
 
     let mut appended = updated.clone();
-    if get_str(&appended, "id").is_none() {
+    let id_taken = id.as_deref().is_some_and(|id| {
+        accounts
+            .iter()
+            .any(|a| get_str(a, "id").as_deref() == Some(id))
+    });
+    if get_str(&appended, "id").is_none() || id_taken {
+        // 外部带来的 id 与库内已有记录冲突时换发新 UUID，保证本地主键唯一。
         appended["id"] = Value::String(uuid::Uuid::new_v4().to_string());
     }
     accounts.push(appended);
@@ -766,6 +797,27 @@ mod tests {
         })
     }
 
+    /// 同一 uid 同时登录国内版与国际版：两条记录必须并存，登录第二档不能覆盖第一档。
+    #[test]
+    fn same_uid_in_other_variant_does_not_overwrite() {
+        let mut accounts: Vec<Value> = vec![];
+        let cn = json!({"id": "acc-cn", "uid": "u-1", "variant": "cn", "nickname": "n"});
+        let ai = json!({"id": "acc-ai", "uid": "u-1", "variant": "ai", "nickname": "n"});
+        upsert_collected_account(&mut accounts, cn);
+        upsert_collected_account(&mut accounts, ai);
+        assert_eq!(accounts.len(), 2, "两档同 uid 必须各占一条");
+        assert_eq!(accounts[0]["variant"], "cn");
+        assert_eq!(accounts[1]["variant"], "ai");
+
+        // 同一档位同一 uid 再登录一次：原地更新，不新增。
+        let cn_again = json!({"id": "acc-cn-2", "uid": "u-1", "variant": "cn", "nickname": "n2"});
+        upsert_collected_account(&mut accounts, cn_again);
+        assert_eq!(accounts.len(), 2, "同档同 uid 应原地更新");
+        assert_eq!(accounts[0]["id"], "acc-cn", "沿用原记录 id");
+        assert_eq!(accounts[0]["nickname"], "n2");
+        assert_eq!(accounts[1]["variant"], "ai", "另一档记录不受影响");
+    }
+
     #[test]
     fn same_nickname_with_different_uids_is_retained() {
         let mut accounts = vec![account("old", Some("uid-1"), "同名", Some("同名"))];
@@ -999,6 +1051,51 @@ mod tests {
         assert_eq!(accounts.len(), 1, "缺 id 刷新不得追加副本");
         assert_eq!(accounts[0]["id"], "local-id", "按 uid 命中时保留库中 id");
         assert_eq!(accounts[0]["access_token"], "new");
+    }
+
+    #[test]
+    fn upsert_account_uid_fallback_does_not_cross_variants() {
+        let mut accounts = vec![
+            json!({"id": "cn-local", "uid": "same-uid", "variant": "cn", "access_token": "cn-old"}),
+            json!({"id": "ai-local", "uid": "same-uid", "variant": "ai", "access_token": "ai-old"}),
+        ];
+        // 国际版刷新回写缺 id：只命中同档（ai），不得覆盖排在前面的国内版记录。
+        upsert_account_in(
+            &mut accounts,
+            &json!({"uid": "same-uid", "variant": "ai", "access_token": "ai-new"}),
+        );
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0]["access_token"], "cn-old");
+        assert_eq!(accounts[1]["access_token"], "ai-new");
+        assert_eq!(accounts[1]["id"], "ai-local");
+
+        // 缺档位字段的旧调用方回写：两条同 uid 时按首个匹配并继承其档位，不追加新行。
+        upsert_account_in(
+            &mut accounts,
+            &json!({"uid": "same-uid", "access_token": "no-variant"}),
+        );
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0]["access_token"], "no-variant");
+    }
+
+    #[test]
+    fn upsert_account_same_id_with_different_uid_does_not_clobber() {
+        let mut accounts = vec![
+            json!({"id": "dup-id", "uid": "uid-a", "variant": "cn", "access_token": "token-a"}),
+        ];
+        upsert_account_in(
+            &mut accounts,
+            &json!({"id": "dup-id", "uid": "uid-b", "variant": "cn", "access_token": "token-b"}),
+        );
+        assert_eq!(accounts.len(), 2, "同 id 不同 uid 不得覆盖原账号");
+        assert_eq!(accounts[0]["uid"], "uid-a");
+        assert_eq!(accounts[0]["access_token"], "token-a");
+        assert_eq!(accounts[1]["uid"], "uid-b");
+        let new_id = accounts[1]["id"].as_str().unwrap_or_default();
+        assert!(
+            !new_id.is_empty() && new_id != "dup-id",
+            "追加记录必须换发唯一 id"
+        );
     }
 
     #[test]

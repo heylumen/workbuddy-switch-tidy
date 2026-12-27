@@ -49,6 +49,23 @@ fn worker() {
     let auth_path = auth_file::auth_file_path(WbVariant::Cn);
     assert!(auth_path.starts_with(&root));
     assert!(config::accounts_file().starts_with(&root));
+    // Safe Live Sync 守卫要求模拟客户端的安装锚点目录已存在（legacy 为 CodeBuddyExtension 目录，
+    // 5.13+ 为数据根目录）。真实设备上由客户端安装/首启创建，测试夹具需显式预建，否则 Linux CI
+    // 会按「拒绝凭空创建安装目录」报错。
+    let is_legacy = auth_path
+        .components()
+        .any(|component| component.as_os_str() == "CodeBuddyExtension");
+    let anchor = if is_legacy {
+        auth_path.ancestors().nth(4).map(Path::to_path_buf)
+    } else {
+        auth_path
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+    };
+    if let Some(dir) = anchor {
+        std::fs::create_dir_all(&dir).unwrap();
+    }
     if mode == "contending-writer" {
         match state_lock::try_auth() {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {

@@ -227,6 +227,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
+            commands::detect_session_cwd_issues,
+            commands::find_sessions_by_old_cwd,
+            commands::apply_session_cwd_repair_with_restart,
+            commands::scan_session_residuals,
+            commands::clean_session_residuals,
+            commands::get_session_transcript,
             commands::get_accounts,
             commands::copy_account_memory,
             commands::get_codebuddy_cli_status,

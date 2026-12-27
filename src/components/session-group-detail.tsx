@@ -3,6 +3,7 @@ import { ArrowRight, ArrowRightLeft, Check, ChevronDown, ChevronLeft, Copy, Elli
 import { toast } from "sonner";
 import { DemoAction } from "@/components/demo-action";
 import { DivergencePreviewDialog } from "@/components/divergence-preview-dialog";
+import { SessionTranscriptButton } from "@/components/session-transcript-dialog";
 import { CodeBuddyAiIdeMark, CodeBuddyCnIdeMark, VscodeExtAiMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -365,6 +366,7 @@ export function GroupDetailPanel(props: GroupDetailPanelProps) {
                         <p className="break-words">{member.projectLabel || "未标记工作区"}</p><p className="break-words">{member.reason}</p>
                       </CollapsibleContent>
                     </Collapsible>
+                    {props.client === "workbuddy" && <SessionTranscriptButton variant={member.variant} sessionId={member.sessionId} />}
                     {isActive && member.versionStatus === "behind" && batchSource && <p className="mt-1.5 flex items-start gap-1 text-[11px] leading-4 text-muted-foreground"><ArrowRight className="mt-0.5 size-3 shrink-0" /><span className="break-words">可从「{batchSource.accountName}」同步</span></p>}
                     {conflict && member.canBeSource && <Button variant="outline" size="sm" className="mt-1.5 h-7 px-2 text-xs" disabled={props.busy || !!props.unifyLoading} onClick={() => props.onPrepareUnify(member)}>{props.unifyLoading === member.memberId ? <Loader2 className="size-3.5 animate-spin" /> : null}{commonMemberIds.has(member.memberId) ? "以旧版为准" : "以此为准"}</Button>}
                   </article>

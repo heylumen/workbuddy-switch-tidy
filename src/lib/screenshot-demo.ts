@@ -27,8 +27,8 @@ interface AccountUsageSeed {
 
 // 演示数据按档位分组：前三行是国内版 fixture，后两行是国际版；最后一行是企业版
 // （国内）演示账号，只覆盖账号页卡片形态（「企业版」标注 + 企业配额 / 不限量）。
-// 国际版只覆盖账号页（及数据同源的积分统计视图）；Token 统计的 workbuddy-ai 源、
-// 限额台账、签到、旅行、轮换保持原有空态，见 `emptyTokenSource` 与各档位能力函数。
+// 国际版覆盖账号页（含个人签到）与数据同源的积分统计视图；Token 统计的 workbuddy-ai 源、
+// 限额台账、旅行、轮换保持原有空态（旅行仅国内版），见 `emptyTokenSource` 与各档位能力函数。
 const intlAccountA: AccountMeta = { id: "demo-account-ai-a", uid: "demo-intl-001", email: "intl-a@example.com", nickname: "国际版 A", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, needsRelogin: false, needsReloginReason: null, variant: "ai" };
 const intlAccountB: AccountMeta = { id: "demo-account-ai-b", uid: "demo-intl-002", email: "intl-b@example.com", nickname: "国际版 B", enterpriseName: "Demo Workspace", expiresAt: 0, refreshExpiresAt: 0, refreshedAt: 0, createdAt: 0, needsRelogin: false, needsReloginReason: null, variant: "ai" };
 
@@ -377,12 +377,12 @@ function buildStatistics(): CreditStatistics {
     retentionDays: 90,
     coverageStartAt: atLocalTime(29, 0, 0),
     // 签到计数与 `checkinLogs()` / `events` 的构造规则保持一致：
-    // 支持签到的账号共 4 个（国内版 A/B/C/D），其中 B 为 already、其余为 success。
+    // 支持个人签到的演示账号共 4 个（国内版 A/B + 国际版 A/B），其中索引 1（国内 B）为 already、其余 3 个为 success；
+    // 企业版 C/D 无个人签到，签到态留空（与后端 `is_enterprise_account` 口径一致）。
     summary: { currentRemaining: Number(totalRemaining.toFixed(2)), currentCapacity: totalCapacity, usageToday, usage7Days, usageThisMonth, todayCheckedInAccounts: 4, todaySuccess: 3, todayAlready: 1, todayFailed: 0 },
     daily,
     accounts: demoAccounts.map((account, index) => {
-      // 国际版没有签到接口：签到态一律留空，与 `variantSupportsCheckin` 一致。
-      const checkinSupported = variantSupportsCheckin(accountVariant(account));
+      const checkinSupported = supportsPersonalCheckinDemo(account);
       const checkinResult = index === 1 ? "already" : "success";
       return {
         accountId: account.id,
@@ -401,8 +401,8 @@ function buildStatistics(): CreditStatistics {
         daily: accountDaily[index],
       };
     }),
-    // 签到事件按档位能力生成：国际版没有签到接口，不构造事件（国内版索引与取值不变）。
-    events: demoAccounts.flatMap((account, index) => variantSupportsCheckin(accountVariant(account))
+    // 签到事件按个人签到能力生成：国内/国际个人号均构造事件，企业号不构造。
+    events: demoAccounts.flatMap((account, index) => supportsPersonalCheckinDemo(account)
       ? [{
           kind: "checkin" as const,
           ts: atLocalTime(0, 8, 6 + index * 9),
@@ -503,9 +503,14 @@ function rateLimitHookStatus(): RateLimitHookStatus {
   };
 }
 
-/** 签到日志只覆盖支持签到的档位；A/B/C 的索引与取值不变，企业版 D 追加在国际版之后。 */
+/** 个人签到演示判定：档位支持且非企业账号。 */
+function supportsPersonalCheckinDemo(account: AccountMeta): boolean {
+  return variantSupportsCheckin(accountVariant(account)) && !account.isEnterprise;
+}
+
+/** 签到日志覆盖国内/国际个人账号；企业账号不写签到日志。 */
 function checkinLogs(): CheckinLog[] {
-  return hydratedAccounts().flatMap((account, accountIndex) => variantSupportsCheckin(accountVariant(account))
+  return hydratedAccounts().flatMap((account, accountIndex) => supportsPersonalCheckinDemo(account)
     ? [0, 1, 2].map((daysAgo) => ({ ts: atLocalTime(daysAgo, 8, 6 + accountIndex * 9), accountId: account.id, email: account.nickname ?? account.email ?? account.id, result: accountIndex === 1 && daysAgo === 0 ? "already" : "success" }))
     : []);
 }

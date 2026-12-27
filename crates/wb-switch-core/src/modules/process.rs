@@ -1186,6 +1186,14 @@ fn close_workbuddy_windows(variant: WbVariant, timeout_secs: i64) -> Result<(), 
 ///
 /// progress 可选：macOS 启动与存活确认阶段推送心跳（避免界面长时间静默）；
 /// Windows/Linux 分支忽略该参数。
+/// Windows 脱离启动参数：WorkBuddy 由本工具拉起后不应挂在本进程的作业对象/进程树里。
+///
+/// 否则当本进程被清理（如调试重建、父进程退出触发作业清理）时，WorkBuddy 会被连带终止，
+/// 正在进行的对话一起丢。`DETACHED_PROCESS` 断开控制台、`CREATE_NEW_PROCESS_GROUP`
+/// 避开 Ctrl+C 传播、`CREATE_BREAKAWAY_FROM_JOB` 脱离父作业（作业禁止时回退 explorer）。
+#[cfg(target_os = "windows")]
+const WINDOWS_DETACHED_LAUNCH_FLAGS: u32 = 0x0100_0000 | 0x0000_0008 | 0x0000_0200;
+
 pub fn launch_workbuddy(variant: WbVariant, progress: Option<&dyn Fn(&str)>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -1214,11 +1222,29 @@ pub fn launch_workbuddy(variant: WbVariant, progress: Option<&dyn Fn(&str)>) -> 
                 ));
             }
             persist_workbuddy_exe(&exe, variant);
-            cmd_builder(&exe)
+            use std::os::windows::process::CommandExt;
+            let spawn_result = cmd_builder(&exe)
+                .creation_flags(WINDOWS_DETACHED_LAUNCH_FLAGS)
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("启动 WorkBuddy 失败: {e}（路径: {}）", exe.display()))?;
+                .spawn();
+            match spawn_result {
+                Ok(_) => {}
+                // ERROR_ACCESS_DENIED：当前作业对象不允许 breakaway（如被父作业限制）。
+                // 交给资源管理器启动，由桌面外壳创建进程，彻底脱离本进程作业/进程树。
+                Err(err) if err.raw_os_error() == Some(5) => {
+                    cmd_builder("explorer.exe").arg(&exe).spawn().map_err(|e| {
+                        format!("启动 WorkBuddy 失败: {e}（路径: {}）", exe.display())
+                    })?;
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "启动 WorkBuddy 失败: {err}（路径: {}）",
+                        exe.display()
+                    ));
+                }
+            }
             Ok(())
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1234,6 +1260,27 @@ pub fn launch_workbuddy(variant: WbVariant, progress: Option<&dyn Fn(&str)>) -> 
 
 #[cfg(test)]
 mod tests {
+    /// 启动 WorkBuddy 必须脱离本进程的作业/进程树：本进程被清理时不能连带终止它。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_detached_launch_flags_break_away_from_supervisor() {
+        assert_ne!(
+            WINDOWS_DETACHED_LAUNCH_FLAGS & 0x0100_0000,
+            0,
+            "CREATE_BREAKAWAY_FROM_JOB"
+        );
+        assert_ne!(
+            WINDOWS_DETACHED_LAUNCH_FLAGS & 0x0000_0008,
+            0,
+            "DETACHED_PROCESS"
+        );
+        assert_ne!(
+            WINDOWS_DETACHED_LAUNCH_FLAGS & 0x0000_0200,
+            0,
+            "CREATE_NEW_PROCESS_GROUP"
+        );
+    }
+
     use super::*;
 
     #[test]
