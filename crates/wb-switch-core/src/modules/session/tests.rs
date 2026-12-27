@@ -1399,20 +1399,27 @@ fn move_backup_prune_keeps_latest_batches() {
     let env = ready_env("move-prune");
     let root = env.paths().store_root.join("move-backups");
     for index in 0..5 {
+        // 用真实时间间隔拉开目录 mtime：Windows 上目录句柄改 mtime 会被拒绝写属性，
+        // 而文件写入与目录创建都会把目录 mtime 刷成当前时间（NTFS/APFS/ext4 精度远高于 30ms）。
+        if index > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
         let dir = root.join(format!("batch-{index}"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("workbuddy.db"), b"old").unwrap();
-        // 拉开 mtime，保证排序确定（默认按修改时间降序保留）。
-        let stamp =
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(index as u64 + 1);
-        if let Ok(file) = std::fs::File::options()
-            .write(true)
-            .open(dir.join("workbuddy.db"))
-        {
-            let _ = file.set_modified(stamp);
-        }
-        let _ = std::fs::File::open(&dir).and_then(|file| file.set_modified(stamp));
     }
+    let mut mtimes: Vec<std::time::SystemTime> = (0..5)
+        .map(|i| {
+            std::fs::metadata(root.join(format!("batch-{i}")))
+                .and_then(|m| m.modified())
+                .unwrap()
+        })
+        .collect();
+    mtimes.sort();
+    assert!(
+        mtimes.windows(2).all(|w| w[0] < w[1]),
+        "测试前置：5 个目录 mtime 必须严格递增，实际 {mtimes:?}"
+    );
 
     let removed = prune_move_backups(&env.paths(), 2);
     assert_eq!(removed, 3, "5 批保留 2 批，应删 3 批");

@@ -17,16 +17,21 @@ concurrency:
 
 jobs:
   rust-tests:
-    name: cargo test (${{ matrix.os }})
+    name: cargo test (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       # 三平台结果一次跑齐：任一平台失败不阻塞其余平台出结果。
       fail-fast: false
       matrix:
-        os:
-          - macos-latest
-          - ubuntu-latest
-          - windows-latest
+        include:
+          # macos-latest 已切到 arm64 池并出现持续容量排队（GitHub 注解：macOS arm64 runners 容量受限）；
+          # 单测不依赖 CPU 架构，改在 x64 的 macos-13 上执行；matrix.label 保持分支保护要求的检查上下文名不变。
+          - os: macos-13
+            label: macos-latest
+          - os: ubuntu-latest
+            label: ubuntu-latest
+          - os: windows-latest
+            label: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -66,7 +71,8 @@ jobs:
   # clippy 必须带 --no-deps：仅检查本仓库代码，依赖告警不归本仓库。
   lint:
     name: lint (tsc + fmt + clippy + server tests)
-    runs-on: macos-latest
+    # 同上：macos-latest(arm64) 容量受限持续排队，lint/测试改在 x64 的 macos-13 执行（上下文名不变）。
+    runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
         with:

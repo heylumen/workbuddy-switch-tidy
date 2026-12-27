@@ -58,7 +58,10 @@ fn worker() {
     let anchor = if is_legacy {
         auth_path.ancestors().nth(4).map(Path::to_path_buf)
     } else {
-        auth_path.parent().and_then(Path::parent).map(Path::to_path_buf)
+        auth_path
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
     };
     if let Some(dir) = anchor {
         std::fs::create_dir_all(&dir).unwrap();
