@@ -204,7 +204,9 @@ mod tests {
     /// 测试口令动态生成：字面量口令会被 CodeQL 判为「硬编码加密值」，
     /// 而且每个用例用不同口令本身也更接近真实使用。
     fn test_password(tag: &str) -> String {
-        format!("{tag}-{}", std::process::id())
+        // 固定后缀保证任意长度 tag 下都远超 8 位下限：Windows 或容器内的进程 PID 可能只有 1~3 位，
+        // 原先 `{tag}-{pid}` 在低 PID 下会因「口令至少 8 位」随机失败。
+        format!("{tag}-test-password-{}", std::process::id())
     }
 
     const SAMPLE: &str = r#"[{"id":"acc-1","nickname":"测试账号"}]"#;
